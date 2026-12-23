@@ -19,8 +19,10 @@ export function formatCount(n: number, locale: Locale): string {
   return n.toLocaleString(locale);
 }
 
-/** The one-character mark a Dictionary carries in the Library and the thumb index. */
+/**
+ * The one-character mark a Dictionary carries in the Library and the thumb index: the first
+ * letter or digit of its title, past any bracket or quote.
+ */
 export function markOf(title: string): string {
-  const [first = "?"] = Array.from(title.trim());
-  return first.toLocaleUpperCase();
+  return (/[\p{L}\p{N}]/u.exec(title)?.[0] ?? "?").toLocaleUpperCase();
 }

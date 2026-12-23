@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* The shell marks the root with the platform and the window material (src/lib/ipc.ts WindowChrome). */
+/* The window marks the root with the platform and its material (src/lib/ipc.ts WindowChrome). */
 @custom-variant macos (:root[data-platform="macos"] &);
 
 /*
@@ -31,6 +31,8 @@
   --color-night-hairline: #2a3757;
   --color-night-rule: #8791ad;
   --color-cloth-notch: #33426a;
+  /* What lies under the command palette. */
+  --color-dim: rgb(8 10 14 / 0.42);
 
   --font-serif: "Charis SIL", "Noto Serif SC", "Noto Serif JP", "Songti SC", "Yu Mincho", serif;
   --font-serif-ja: "Charis SIL", "Noto Serif JP", "Yu Mincho", "Hiragino Mincho ProN", serif;
@@ -43,19 +45,41 @@
   --text-search: 17px;
   --text-index: 15px;
   --text-index--line-height: 26px;
-  --text-title: 12px;
+  --text-lead: 14px;
+  --text-lead--line-height: 1.5;
   --text-body: 13px;
   --text-body--line-height: 1.45;
+  --text-title: 12px;
+  --text-note: 12px;
+  --text-note--line-height: 1.45;
   --text-label: 11.5px;
+  --text-hint: 11px;
 
   --radius-sharp: 2px;
-  --radius-window: 8px;
 
   --spacing-xs: 4px;
   --spacing-sm: 8px;
   --spacing-md: 12px;
   --spacing-lg: 16px;
   --spacing-xl: 34px;
+  /* Heights: a row of a list (and a small control), a button, a line of a table. */
+  --spacing-row: 26px;
+  --spacing-control: 28px;
+  --spacing-line: 34px;
+  /* The headword column, and in a window under --breakpoint-snug. */
+  --spacing-column: 264px;
+  --spacing-column-snug: 200px;
+
+  /* The measure Entries and running text keep to. */
+  --container-measure: 860px;
+
+  /* Under tight the cover band is icons alone, under narrow the headword column is an
+     overlay, under snug it is slimmer, under wide the thumb index is marks alone. */
+  --breakpoint-*: initial;
+  --breakpoint-tight: 540px;
+  --breakpoint-narrow: 620px;
+  --breakpoint-snug: 860px;
+  --breakpoint-wide: 1100px;
 
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
 
@@ -64,6 +88,14 @@
   @keyframes seat {
     from {
       translate: 100% 0;
+    }
+  }
+
+  /* Something worth saying only if it goes on for a while. */
+  --animate-late: late 1ms 0.4s backwards;
+  @keyframes late {
+    from {
+      visibility: hidden;
     }
   }
 
@@ -95,6 +127,11 @@
   --notch: var(--color-ink);
   --notch-ink: var(--color-india-paper);
   --here-ink: var(--color-here-ink);
+  /* The outline of a text field: at least 3:1 against the page, unlike a hairline. */
+  --field-rule: color-mix(in srgb, var(--ink-secondary) 70%, var(--paper));
+  /* A row under the pointer: half way to the shade of the current one. */
+  --hover: color-mix(in srgb, var(--paper-shade) 55%, transparent);
+  --scrollbar: color-mix(in srgb, var(--ink-secondary) 55%, transparent);
 }
 
 /*
@@ -136,6 +173,7 @@
 @theme inline {
   --color-paper: var(--paper);
   --color-shade: var(--paper-shade);
+  --color-hover: var(--hover);
   --color-text: var(--ink);
   --color-text-secondary: var(--ink-secondary);
   --color-hair: var(--hairline);
@@ -147,6 +185,7 @@
   --color-field-text: var(--field-ink);
   --color-field-text-secondary: var(--field-ink-secondary);
   --color-field-hover: var(--field-hover);
+  --color-field-rule: var(--field-rule);
   --color-notch: var(--notch);
   --color-notch-text: var(--notch-ink);
 }
@@ -161,6 +200,7 @@
     @apply bg-paper font-sans text-body text-text antialiased;
     caret-color: var(--here);
     accent-color: var(--here);
+    scrollbar-color: var(--scrollbar) transparent;
     overflow: hidden;
   }
   ::selection {
@@ -174,7 +214,7 @@
     outline: 2px solid var(--rule);
     outline-offset: 1px;
   }
-  header :focus-visible {
+  :is([data-cover], [data-speaking]) :focus-visible {
     outline-color: var(--color-on-cover);
   }
   :lang(ja) {
@@ -196,8 +236,8 @@
   :root[data-material] body {
     background: transparent;
   }
-  @media (width > 620px) {
-    :root[data-material] .headword-column {
+  :root[data-material] .headword-column {
+    @variant narrow {
       background: color-mix(in srgb, var(--paper) 65%, transparent);
     }
   }

@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use opendict_core::JsonFile;
 use serde::{Deserialize, Serialize};
 use tauri_plugin_global_shortcut::{Modifiers, Shortcut};
 
@@ -24,8 +25,12 @@ pub enum Role {
 /// The Mini Window's settings, saved as soon as they change.
 #[derive(Debug, Clone)]
 pub struct MiniSettings {
-    file: PathBuf,
-    stored: Stored,
+    /// Where they are kept, or why there is no data directory to keep them in.
+    file: Result<PathBuf, String>,
+    /// What the file holds; every default when it could not be read.
+    stored: JsonFile<Stored>,
+    /// Why it could not be read.
+    problem: Option<String>,
 }
 
 /// As the file holds them. A shortcut is an accelerator such as `Control+Alt+KeyD`; an
@@ -77,23 +82,44 @@ pub struct SettingsView {
 }
 
 impl MiniSettings {
-    /// Reads the settings from `file`. A missing file means every default; a file that
-    /// cannot be read means every default too, with the reason why (the next change
-    /// replaces it).
-    pub fn load(file: &Path) -> (MiniSettings, Option<String>) {
-        let (stored, problem) = match std::fs::read_to_string(file) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(stored) => (stored, None),
-                Err(error) => (Stored::default(), Some(problem(file, error))),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Stored::default(), None),
-            Err(error) => (Stored::default(), Some(problem(file, error))),
+    /// Reads the settings from `file`. A missing file means every default. So does one
+    /// that cannot be read, or that there is no data directory for, as long as that lasts:
+    /// see [`MiniSettings::problem`].
+    pub fn load(file: Result<PathBuf, String>) -> MiniSettings {
+        let read = match &file {
+            Ok(file) => JsonFile::load(file).map_err(|error| error.to_string()),
+            Err(problem) => Err(problem.clone()),
         };
-        let settings = MiniSettings {
-            file: file.to_owned(),
+        let (stored, problem) = match read {
+            Ok(stored) => (stored, None),
+            Err(problem) => (JsonFile::in_memory(Stored::default()), Some(problem)),
+        };
+        MiniSettings {
+            file,
             stored,
-        };
-        (settings, problem)
+            problem,
+        }
+    }
+
+    /// Why the settings could not be read, if they could not.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// Tries a file that could not be read again before anything is changed: another
+    /// program may have had it open for a moment. While it cannot be read nothing is
+    /// changed either, since saving would lose what it holds, or make a data directory that
+    /// is only away for now look like a new and empty one.
+    fn read_if_need_be(&mut self) -> Result<(), String> {
+        if self.problem.is_some() {
+            *self = MiniSettings::load(self.file.clone());
+        }
+        self.problem.clone().map_or(Ok(()), Err)
+    }
+
+    /// Where the settings file went when it was found damaged.
+    pub fn set_aside(&self) -> Option<&Path> {
+        self.stored.set_aside()
     }
 
     /// The shortcut for `role`, or `None` when it is turned off (or the file holds one
@@ -129,6 +155,7 @@ impl MiniSettings {
     /// it off. A shortcut needs a modifier and one other key, and the two shortcuts must
     /// differ. Nothing changes if the shortcut is refused.
     pub fn set_shortcut(&mut self, role: Role, accelerator: Option<&str>) -> Result<(), String> {
+        self.read_if_need_be()?;
         let text = match accelerator.map(str::trim).filter(|text| !text.is_empty()) {
             None => String::new(),
             Some(text) => {
@@ -143,37 +170,24 @@ impl MiniSettings {
                 self::accelerator(shortcut)
             }
         };
-        let mut stored = self.stored.clone();
-        match role {
+        self.change(|stored| match role {
             Role::LookUpSelection => stored.look_up_selection = text,
             Role::ShowMainWindow => stored.show_main_window = text,
-        }
-        self.save(stored)
+        })
     }
 
     pub fn set_watch_clipboard(&mut self, on: bool) -> Result<(), String> {
-        let stored = Stored {
-            watch_clipboard: on,
-            ..self.stored.clone()
-        };
-        self.save(stored)
+        self.read_if_need_be()?;
+        self.change(|stored| stored.watch_clipboard = on)
     }
 
-    /// Writes to a temporary file first so a crash never leaves a half-written file. The
-    /// settings change only once they are saved.
-    fn save(&mut self, stored: Stored) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(&stored).expect("settings serialise");
-        let write = || -> std::io::Result<()> {
-            if let Some(folder) = self.file.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            let temporary = self.file.with_extension("json.tmp");
-            std::fs::write(&temporary, text)?;
-            std::fs::rename(&temporary, &self.file)
-        };
-        write().map_err(|error| problem(&self.file, error))?;
-        self.stored = stored;
-        Ok(())
+    fn change(&mut self, change: impl FnOnce(&mut Stored)) -> Result<(), String> {
+        self.stored
+            .change(|stored| {
+                change(stored);
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -204,21 +218,13 @@ pub fn accelerator(shortcut: Shortcut) -> String {
     parts.join("+")
 }
 
-fn problem(file: &Path, error: impl ToString) -> String {
-    format!(
-        "{} could not be read or saved: {}",
-        file.display(),
-        error.to_string()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn settings_in(dir: &tempfile::TempDir) -> MiniSettings {
-        let (settings, problem) = MiniSettings::load(&dir.path().join(FILE_NAME));
-        assert_eq!(problem, None);
+        let settings = MiniSettings::load(Ok(dir.path().join(FILE_NAME)));
+        assert_eq!(settings.problem(), None);
         settings
     }
 
@@ -319,17 +325,59 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_file_gives_the_defaults_and_says_why() {
+    fn a_damaged_file_is_set_aside_and_gives_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(FILE_NAME);
-        std::fs::write(&file, "{ not json").unwrap();
-        let (settings, problem) = MiniSettings::load(&file);
-        assert!(problem.is_some());
+        std::fs::write(dir.path().join(FILE_NAME), "{ not json").unwrap();
+
+        let settings = settings_in(&dir);
+
+        assert_eq!(settings.view(), settings_in(&dir).view());
+        assert!(settings.set_aside().is_some_and(Path::exists));
         assert!(!settings.watch_clipboard());
         assert_eq!(
             settings.shortcut(Role::LookUpSelection),
             Some(Shortcut::from_str("CommandOrControl+Alt+D").unwrap())
         );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_tried_again_and_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        settings_in(&dir)
+            .set_shortcut(Role::ShowMainWindow, None)
+            .unwrap();
+        let file = dir.path().join(FILE_NAME);
+        let away = dir.path().join("away");
+        // A folder in its place cannot be read as a file, like one another program holds.
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut settings = MiniSettings::load(Ok(file.clone()));
+        assert!(settings.problem().is_some());
+        assert!(settings.set_watch_clipboard(true).is_err());
+        assert!(!settings.watch_clipboard(), "it would not have been kept");
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        settings.set_watch_clipboard(true).unwrap();
+
+        assert_eq!(settings.problem(), None);
+        for settings in [settings, settings_in(&dir)] {
+            assert!(settings.watch_clipboard());
+            assert_eq!(settings.shortcut(Role::ShowMainWindow), None);
+        }
+    }
+
+    /// A synced folder that is away for now, or a drive that is not there: a settings file
+    /// made in its place would pass for the reader's data, empty, at the next start.
+    #[test]
+    fn nothing_is_changed_or_written_while_there_is_no_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = MiniSettings::load(Err("it is not there".to_owned()));
+        assert_eq!(settings.problem(), Some("it is not there"));
+        let refused = Err("it is not there".to_owned());
+        assert_eq!(settings.set_watch_clipboard(true), refused);
+        assert_eq!(settings.set_shortcut(Role::ShowMainWindow, None), refused);
+        assert_eq!(settings.view(), settings_in(&dir).view());
     }
 
     #[test]

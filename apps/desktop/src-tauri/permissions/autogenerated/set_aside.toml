@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-aside"
+description = "Enables the set_aside command without any pre-configured scope."
+commands.allow = ["set_aside"]
+
+[[permission]]
+identifier = "deny-set-aside"
+description = "Denies the set_aside command without any pre-configured scope."
+commands.deny = ["set_aside"]

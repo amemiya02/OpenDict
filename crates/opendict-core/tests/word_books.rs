@@ -32,11 +32,10 @@ fn a_saved_word_remembers_its_dictionary_and_when_it_was_saved() {
     let mut books = WordBooks::load(&file(&folder)).unwrap();
     let book = books.create("Reading").unwrap();
 
-    let saved = books
-        .toggle(book, "serendipity", english(), morning())
+    books
+        .save("serendipity", english(), "Unused", morning())
         .unwrap();
 
-    assert!(saved, "the word was not in the Word Book, so it is added");
     let reloaded = WordBooks::load(&file(&folder)).unwrap();
     let word = &reloaded.book(book).unwrap().words[0];
     assert_eq!(word.headword, "serendipity");
@@ -47,22 +46,37 @@ fn a_saved_word_remembers_its_dictionary_and_when_it_was_saved() {
 }
 
 #[test]
-fn saving_a_word_that_is_already_there_removes_it() {
+fn a_word_that_is_already_there_stays_as_it_is_when_saved_again() {
     let folder = tempfile::tempdir().unwrap();
-    let mut books = WordBooks::load(&file(&folder)).unwrap();
-    let book = books.create("Reading").unwrap();
-    books.toggle(book, "apple", english(), morning()).unwrap();
+    let (mut books, book) = reading_list(&folder);
+    let before = books.books().to_vec();
+
     books
-        .toggle(book, "serendipity", english(), morning())
+        .save("banter", japanese(), "Unused", SystemTime::now())
         .unwrap();
 
-    let saved = books.toggle(book, "apple", english(), morning()).unwrap();
+    assert_eq!(books.books(), before);
+    assert!(books.book(book).unwrap().words[0].note.is_some());
+}
 
-    assert!(!saved);
-    assert_eq!(
-        headwords(WordBooks::load(&file(&folder)).unwrap().book(book).unwrap()),
-        ["serendipity"]
+/// A file from a computer whose clock was wrong, or edited by hand: OpenDict 0.1 did not
+/// start with it.
+#[test]
+fn a_time_no_system_can_hold_does_not_stop_the_app() {
+    let folder = tempfile::tempdir().unwrap();
+    let words = r#"[{ "headword": "apple", "savedFrom": { "dictionaryId": "a", "dictionaryTitle": "A" }, "note": null, "added": 18446744073709551615 }]"#;
+    let written = format!(
+        r#"{{ "books": [{{ "id": 1, "name": "One", "words": {words} }}], "nextId": 2, "current": 1 }}"#
     );
+    std::fs::write(file(&folder), &written).unwrap();
+
+    let books = WordBooks::load(&file(&folder)).unwrap();
+
+    // Some systems do hold it; the others keep the file for a repair by hand.
+    if books.books().is_empty() {
+        let aside = std::fs::read_to_string(books.set_aside().unwrap()).unwrap();
+        assert_eq!(aside, written);
+    }
 }
 
 #[test]
@@ -78,9 +92,8 @@ fn the_reader_chooses_which_of_several_word_books_to_add_to() {
     );
 
     books.choose(novel).unwrap();
-    let current = books.current().unwrap().id;
     books
-        .toggle(current, "banter", english(), morning())
+        .save("banter", english(), "Unused", morning())
         .unwrap();
 
     let reloaded = WordBooks::load(&file(&folder)).unwrap();
@@ -91,6 +104,26 @@ fn the_reader_chooses_which_of_several_word_books_to_add_to() {
     assert!(reloaded.book(paper).unwrap().words.is_empty());
 }
 
+/// A file edited by hand, or merged by a sync client.
+#[test]
+fn a_chosen_word_book_that_is_not_there_does_not_stop_words_from_being_saved() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        file(&folder),
+        r#"{ "books": [{ "id": 1, "name": "One", "words": [] }], "nextId": 8, "current": 7 }"#,
+    )
+    .unwrap();
+    let mut books = WordBooks::load(&file(&folder)).unwrap();
+    assert_eq!(books.current(), None);
+
+    books
+        .save("apple", english(), "Word Book", morning())
+        .unwrap();
+
+    assert_eq!(books.current().unwrap().name, "Word Book");
+    assert_eq!(headwords(books.current().unwrap()), ["apple"]);
+}
+
 #[test]
 fn the_same_word_can_be_in_two_word_books() {
     let folder = tempfile::tempdir().unwrap();
@@ -98,8 +131,10 @@ fn the_same_word_can_be_in_two_word_books() {
     let first = books.create("One").unwrap();
     let second = books.create("Two").unwrap();
 
-    assert!(books.toggle(first, "apple", english(), morning()).unwrap());
-    assert!(books.toggle(second, "apple", english(), morning()).unwrap());
+    for book in [first, second] {
+        books.choose(book).unwrap();
+        books.save("apple", english(), "Unused", morning()).unwrap();
+    }
 
     assert_eq!(headwords(books.book(first).unwrap()), ["apple"]);
     assert_eq!(headwords(books.book(second).unwrap()), ["apple"]);
@@ -110,7 +145,9 @@ fn a_saved_word_can_carry_a_note_or_example_sentence() {
     let folder = tempfile::tempdir().unwrap();
     let mut books = WordBooks::load(&file(&folder)).unwrap();
     let book = books.create("Reading").unwrap();
-    books.toggle(book, "banter", english(), morning()).unwrap();
+    books
+        .save("banter", english(), "Unused", morning())
+        .unwrap();
 
     books
         .set_note(book, "banter", "  “Some banter at breakfast,” p. 12  ")
@@ -119,7 +156,8 @@ fn a_saved_word_can_carry_a_note_or_example_sentence() {
     let reloaded = WordBooks::load(&file(&folder)).unwrap();
     assert_eq!(
         reloaded.book(book).unwrap().words[0].note.as_deref(),
-        Some("“Some banter at breakfast,” p. 12")
+        Some("  “Some banter at breakfast,” p. 12  "),
+        "as it was typed: the reader may still be at it"
     );
 
     books.set_note(book, "banter", "   ").unwrap();
@@ -144,8 +182,10 @@ fn words_can_be_removed() {
     let folder = tempfile::tempdir().unwrap();
     let mut books = WordBooks::load(&file(&folder)).unwrap();
     let book = books.create("Reading").unwrap();
-    books.toggle(book, "apple", english(), morning()).unwrap();
-    books.toggle(book, "banter", english(), morning()).unwrap();
+    books.save("apple", english(), "Unused", morning()).unwrap();
+    books
+        .save("banter", english(), "Unused", morning())
+        .unwrap();
 
     books.remove(book, "apple").unwrap();
 
@@ -182,7 +222,7 @@ fn deleting_the_chosen_word_book_chooses_another() {
     let mut books = WordBooks::load(&file(&folder)).unwrap();
     let first = books.create("One").unwrap();
     let second = books.create("Two").unwrap();
-    books.toggle(second, "apple", english(), morning()).unwrap();
+    books.save("apple", english(), "Unused", morning()).unwrap();
 
     books.delete(second).unwrap();
 
@@ -204,18 +244,10 @@ fn an_unknown_word_book_is_an_error() {
     let book = books.create("One").unwrap();
     books.delete(book).unwrap();
 
-    assert!(books.toggle(book, "apple", english(), morning()).is_err());
+    assert!(books.remove(book, "apple").is_err());
     assert!(books.choose(book).is_err());
     assert!(books.rename(book, "Two").is_err());
     assert!(books.delete(book).is_err());
-}
-
-#[test]
-fn a_damaged_word_books_file_is_an_error() {
-    let folder = tempfile::tempdir().unwrap();
-    std::fs::write(file(&folder), "{ books: [").unwrap();
-
-    assert!(WordBooks::load(&file(&folder)).is_err());
 }
 
 #[test]
@@ -243,9 +275,11 @@ fn japanese() -> SavedFrom {
 fn reading_list(folder: &tempfile::TempDir) -> (WordBooks, WordBookId) {
     let mut books = WordBooks::load(&file(folder)).unwrap();
     let book = books.create("Reading").unwrap();
-    books.toggle(book, "食べる", japanese(), morning()).unwrap();
+    books
+        .save("食べる", japanese(), "Unused", morning())
+        .unwrap();
     let later = morning() + Duration::from_secs(90);
-    books.toggle(book, "banter", english(), later).unwrap();
+    books.save("banter", english(), "Unused", later).unwrap();
     books
         .set_note(
             book,
@@ -262,12 +296,12 @@ fn a_word_book_exports_to_csv_with_a_header_row() {
     let (books, book) = reading_list(&folder);
     let exported = folder.path().join("Reading.csv");
 
-    books.export(book, ExportFormat::Csv, &exported).unwrap();
+    books.export(book, &exported, ExportFormat::Csv).unwrap();
 
     assert_eq!(
         std::fs::read_to_string(&exported).unwrap(),
         concat!(
-            "Headword,Note,Dictionary,Added\n",
+            "\u{feff}Headword,Note,Dictionary,Added\n",
             "banter,\"\"\"Some banter,\"\" he said,\tat breakfast\np. 12\",Sample English Dictionary,2026-11-17T09:31:30Z\n",
             "食べる,,サンプル国語辞典,2026-11-17T09:30:00Z\n",
         )
@@ -280,12 +314,12 @@ fn a_word_book_exports_to_tsv_with_a_header_row() {
     let (books, book) = reading_list(&folder);
     let exported = folder.path().join("Reading.tsv");
 
-    books.export(book, ExportFormat::Tsv, &exported).unwrap();
+    books.export(book, &exported, ExportFormat::Tsv).unwrap();
 
     assert_eq!(
         std::fs::read_to_string(&exported).unwrap(),
         concat!(
-            "Headword\tNote\tDictionary\tAdded\n",
+            "\u{feff}Headword\tNote\tDictionary\tAdded\n",
             "banter\t\"\"\"Some banter,\"\" he said,\tat breakfast\np. 12\"\tSample English Dictionary\t2026-11-17T09:31:30Z\n",
             "食べる\t\tサンプル国語辞典\t2026-11-17T09:30:00Z\n",
         )
@@ -297,14 +331,18 @@ fn an_empty_word_book_exports_its_header_row() {
     let folder = tempfile::tempdir().unwrap();
     let mut books = WordBooks::load(&file(&folder)).unwrap();
     let book = books.create("Empty").unwrap();
-    let exported = folder.path().join("exports").join("Empty.csv");
+    let exported = folder.path().join("Empty.csv");
+    // The reader's own files are left as they are, whatever they are called.
+    let neighbour = folder.path().join("Empty.csv.partial");
+    std::fs::write(&neighbour, "mine").unwrap();
 
-    books.export(book, ExportFormat::Csv, &exported).unwrap();
+    books.export(book, &exported, ExportFormat::Csv).unwrap();
 
     assert_eq!(
         std::fs::read_to_string(&exported).unwrap(),
-        "Headword,Note,Dictionary,Added\n"
+        "\u{feff}Headword,Note,Dictionary,Added\n"
     );
+    assert_eq!(std::fs::read_to_string(&neighbour).unwrap(), "mine");
 }
 
 #[test]
@@ -314,14 +352,14 @@ fn exported_times_are_calendar_dates_in_utc() {
     let book = books.create("Dates").unwrap();
     let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
     books
-        .toggle(book, "leap", english(), at(1_835_481_599))
+        .save("leap", english(), "Unused", at(1_835_481_599))
         .unwrap();
     books
-        .toggle(book, "millennium", english(), at(946_684_800))
+        .save("millennium", english(), "Unused", at(946_684_800))
         .unwrap();
     let exported = folder.path().join("Dates.tsv");
 
-    books.export(book, ExportFormat::Tsv, &exported).unwrap();
+    books.export(book, &exported, ExportFormat::Tsv).unwrap();
 
     let text = std::fs::read_to_string(&exported).unwrap();
     let added: Vec<&str> = text
@@ -330,4 +368,33 @@ fn exported_times_are_calendar_dates_in_utc() {
         .map(|line| line.rsplit('\t').next().unwrap())
         .collect();
     assert_eq!(added, ["2000-01-01T00:00:00Z", "2028-02-29T23:59:59Z"]);
+}
+
+#[test]
+fn the_first_word_saved_makes_a_word_book_for_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut books = WordBooks::load(&file(&folder)).unwrap();
+
+    books
+        .save("apple", english(), "My words", morning())
+        .unwrap();
+
+    let book = books.current().unwrap();
+    assert_eq!(book.name, "My words");
+    assert_eq!(book.words[0].headword, "apple");
+}
+
+#[test]
+fn a_deleted_word_book_comes_back_whole_when_the_deletion_is_undone() {
+    let folder = tempfile::tempdir().unwrap();
+    let (mut books, book) = reading_list(&folder);
+    let before = books.books().to_vec();
+
+    books.delete(book).unwrap();
+    assert!(books.books().is_empty());
+    books.undo().unwrap();
+
+    let books = WordBooks::load(&file(&folder)).unwrap();
+    assert_eq!(books.books(), before);
+    assert_eq!(books.current().map(|book| book.id), Some(book));
 }

@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use opendict_core::{IndexResult, IndexState, Library, Start};
+use opendict_core::{IndexResult, IndexState, Library};
 use opendict_mdict_fixture::{Damage, MdxBuilder};
 
 fn sample() -> MdxBuilder {
@@ -43,7 +43,7 @@ fn states(library: &Library) -> Vec<(String, IndexState)> {
 fn html(library: &Library, headword: &str) -> Vec<String> {
     library
         .look_up(headword)
-        .unwrap()
+        .entries
         .into_iter()
         .map(|entry| entry.html)
         .collect()
@@ -225,41 +225,6 @@ fn a_dictionary_that_fails_to_index_does_not_hold_up_the_others() {
 }
 
 #[test]
-fn the_index_answers_prefix_queries_in_index_order() {
-    let data = tempfile::tempdir().unwrap();
-    let folder = tempfile::tempdir().unwrap();
-    put(folder.path(), "sample.mdx", &sample());
-    let mut library = load(data.path());
-    library.add_folder(folder.path()).unwrap();
-    library.build_indexes();
-    let id = library.dictionaries().next().unwrap().id.clone();
-    let index = library.index_of(&id).unwrap();
-
-    let headwords = |start, limit| -> Vec<String> {
-        index
-            .headwords(start, limit)
-            .unwrap()
-            .into_iter()
-            .map(|item| item.headword)
-            .collect()
-    };
-
-    // Keys ignore letter case; each headword is listed once, then the column continues.
-    assert_eq!(
-        headwords(Start::AtKey("ap"), 3),
-        ["apple", "Apricot", "bank"]
-    );
-    assert_eq!(
-        headwords(Start::AtKey("b"), 10),
-        ["bank", "color", "colour"]
-    );
-    assert_eq!(headwords(Start::AtKey(""), 2), ["apple", "Apricot"]);
-    assert_eq!(headwords(Start::AtKey("zzz"), 5), Vec::<String>::new());
-    let bank = index.headwords(Start::AtKey("bank"), 1).unwrap().remove(0);
-    assert_eq!(headwords(Start::After(&bank), 5), ["color", "colour"]);
-}
-
-#[test]
 fn an_in_memory_library_is_indexed_before_it_is_returned() {
     let folder = tempfile::tempdir().unwrap();
     put(folder.path(), "sample.mdx", &sample());
@@ -295,4 +260,33 @@ fn a_damaged_stored_index_is_rebuilt_not_trusted() {
         html(&library, "color"),
         ["<p>what light shows (sample)</p>"]
     );
+}
+
+/// The header is whole, so only reading a row can find the damage.
+#[test]
+fn an_index_found_damaged_while_reading_says_so_and_the_next_scan_rebuilds_it() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    put(folder.path(), "sample.mdx", &sample());
+    let mut library = load(data.path());
+    library.add_folder(folder.path()).unwrap();
+    library.build_indexes();
+    drop(library);
+    for entry in std::fs::read_dir(data.path().join("indexes")).unwrap() {
+        let path = entry.unwrap().path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[56..].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+    }
+
+    let mut library = load(data.path());
+    let answers = library.look_up("apple");
+    assert_eq!(answers.entries, []);
+    assert_eq!(answers.failures[0].dictionary_title, "Sample");
+    assert!(answers.failures[0].reason.contains("scan the Library"));
+    assert_eq!(library.suggest("app", 10).items, []);
+
+    library.rescan().unwrap();
+    library.build_indexes();
+    assert_eq!(html(&library, "apple"), ["<p>a round fruit (sample)</p>"]);
 }

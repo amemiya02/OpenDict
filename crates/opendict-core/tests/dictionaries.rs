@@ -32,6 +32,22 @@ fn library_of(folder: &Path, data: &Path) -> Library {
 }
 
 #[test]
+fn a_dictionary_without_a_title_of_its_own_goes_by_its_file_name() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    put(folder.path(), "a/untitled.mdx", &dictionary(""));
+    put(
+        folder.path(),
+        "b/oxford.mdx",
+        &dictionary("Title (No HTML code allowed)"),
+    );
+
+    let library = library_of(folder.path(), data.path());
+    let titles: Vec<_> = library.dictionaries().map(|d| d.title.as_str()).collect();
+    assert_eq!(titles, ["untitled", "oxford"]);
+}
+
+#[test]
 fn a_dictionary_is_its_mdx_with_its_mdd_files_and_the_styles_and_scripts_beside_it() {
     let data = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
@@ -141,7 +157,9 @@ fn a_different_dictionary_put_at_the_same_path_is_a_new_dictionary() {
     put(folder.path(), "current.mdx", &dictionary("First edition"));
     let mut library = library_of(folder.path(), data.path());
     let first = library.dictionaries().next().unwrap().id.clone();
-    library.set_enabled(&first, false).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&first), false)
+        .unwrap();
     drop(library);
 
     put(folder.path(), "current.mdx", &dictionary("Second edition"));

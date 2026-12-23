@@ -34,6 +34,8 @@ window-vibrancy = "0.8"
 tauri-plugin-updater = "2"
 # The Mini Window's shortcuts work from any application.
 tauri-plugin-global-shortcut = "2"
+# Two copies of the app would overwrite each other's data.
+tauri-plugin-single-instance = "2"
 
 # Mica needs Windows 11: the build number decides.
 [target.'cfg(target_os = "windows")'.dependencies]

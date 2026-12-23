@@ -92,16 +92,16 @@ impl IndexJob {
         let result = match self.reader.headwords(progress) {
             Ok(None) => IndexResult::Cancelled,
             Err(error) => IndexResult::Failed(error.to_string()),
-            Ok(Some(headwords)) => {
-                let bytes = StoredIndex::encode(headwords, &self.stamp);
-                match self.place(bytes) {
+            Ok(Some(headwords)) => match StoredIndex::encode(headwords, &self.stamp) {
+                None => IndexResult::Failed("it has too many headwords to index".to_owned()),
+                Some(bytes) => match self.place(bytes) {
                     Ok(place) => IndexResult::Built(BuiltIndex {
                         stamp: self.stamp,
                         place,
                     }),
                     Err(error) => IndexResult::Failed(error.to_string()),
-                }
-            }
+                },
+            },
         };
         IndexOutcome {
             dictionary_id: self.dictionary_id,

@@ -43,6 +43,10 @@ typography:
     fontSize: "15px"
     fontWeight: 400
     lineHeight: "26px"
+  lead:
+    fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, -apple-system, Microsoft YaHei UI, PingFang SC, Hiragino Sans, Yu Gothic UI, sans-serif"
+    fontSize: "14px"
+    fontWeight: 400
   title:
     fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, -apple-system, Microsoft YaHei UI, PingFang SC, Hiragino Sans, Yu Gothic UI, sans-serif"
     fontSize: "12px"
@@ -52,11 +56,19 @@ typography:
     fontSize: "13px"
     fontWeight: 400
     lineHeight: 1.45
+  note:
+    fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, -apple-system, Microsoft YaHei UI, PingFang SC, Hiragino Sans, Yu Gothic UI, sans-serif"
+    fontSize: "12px"
+    fontWeight: 400
   label:
     fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, -apple-system, Microsoft YaHei UI, PingFang SC, Hiragino Sans, Yu Gothic UI, sans-serif"
     fontSize: "11.5px"
     fontWeight: 400
     fontFeature: "tnum"
+  hint:
+    fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, -apple-system, Microsoft YaHei UI, PingFang SC, Hiragino Sans, Yu Gothic UI, sans-serif"
+    fontSize: "11px"
+    fontWeight: 400
 rounded:
   sharp: "2px"
   window: "8px"
@@ -138,7 +150,7 @@ The window is one well-set page of a dictionary. Every Dictionary in the Current
 
 Density is a feature. A reader comparing four dictionaries wants to see four dictionaries, so the headword column runs full, the page rules run to the fore-edge, and empty space only appears where there is genuinely nothing to show. Colour is almost absent: paper, ink, and one vermilion that only ever means "you are here".
 
-The system was built and reviewed as a clickable prototype in `design/prototype/`. The rules below describe that build. Where the shipped app differs, the build in the app wins and this file is updated.
+The system was built and reviewed as a clickable prototype in `design/prototype/`. Every size, colour and type step below is a token in `apps/desktop/src/styles.css`; the lint rules refuse raw ones in the interface's code. Where the shipped app differs, the build in the app wins and this file is updated.
 
 **Key Characteristics:**
 - Ink-black cover band as the title bar; India-paper page beneath it.
@@ -184,8 +196,11 @@ A near-monochrome palette of paper and ink, with a navy bookcloth night side and
 - **Search** (400, 17px serif): the text being typed in the search field, so the query looks like the headword it will become.
 - **Index** (400, 15px serif, 26px rows): the headword column and the headword lists on the empty and no-match pages.
 - **Title** (700, 12px sans): each Dictionary's name in its section header, in 【 】.
-- **Body** (400, 13px sans, 1.45): controls, the Library, the command palette.
-- **Label** (400, 11–11.5px sans, tabular figures): counts, the status line, notch captions, keyboard hints.
+- **Lead** (400, 14px sans): the first line of an empty or no-match page.
+- **Body** (400, 13px sans, 1.45): controls, the Library, the settings, the command palette.
+- **Note** (400, 12px sans): what explains a control or a list, and the tabs.
+- **Label** (400, 11.5px sans, tabular figures): the status line and notch captions.
+- **Hint** (400, 11px sans): keyboard hints, and the counts in the headword column.
 
 Running text inside the page is held to an 860px measure; the rules around it are not.
 
@@ -199,9 +214,11 @@ Running text inside the page is held to an 860px measure; the rules around it ar
 A fixed desktop frame: a 48px cover band across the top, a 264px headword column on the left, the page in the middle, a 168px thumb index on the right, and a 26px status line under the page. The page scrolls; the frame does not.
 
 - **Page:** 18px top, 34px left and 30px right padding. The page head (headword, pronunciation, answer count, actions) sits over a double rule; Dictionary sections follow, separated by single rules. Both rules run the full width of the page to the thumb index.
-- **Headword column** starts with Headword index when the search field is empty and Lookup suggestions when it contains a query. History and Word Book use their own titles. A double rule separates the title from the list and its optional note about lemmatization or near matches. The four tabs sit below the list. Manage opens the Library and application settings.
+- **Cover band** carries, from the left: the app's name and, once there are Groups, the Current Group; Back and Forward; the search field; Commands, Library and Settings, each with its label.
+- **Headword column** starts with Headword index when the search field is empty and Suggestions when it contains a query. History and Word Book use their own titles, with what can be done to the whole list (Clear, Manage) beside them. A double rule separates the title from the list and its optional note about lemmatization or near matches. The three tabs sit below the list.
+- **The app's own pages** (Library, Settings, Word Book) take the page's place and have its head. Esc returns to the page and the search field.
 - **Density:** 26px index rows, 36px Dictionary headers, 28px buttons. Groups sit tight; separation comes from rules, not from padding.
-- **Responsive:** at 1100px and below the thumb index drops its captions and keeps only the notches. At 860px and below the column narrows to 200px. At 620px and below the column becomes an overlay over the page, opened by a toggle in the cover band or by typing, and put away by choosing a word, the toggle or Esc; the wordmark gives way, while window controls and back/forward stay.
+- **Responsive:** at 1100px and below the thumb index drops its captions and keeps only the notches. At 860px and below the column narrows to 200px. At 620px and below the column becomes an overlay over the page, opened by a toggle in the cover band or by typing, and put away by choosing a word, the toggle or Esc; the wordmark gives way (at 860px already, where there is a Current Group to show), while window controls and back/forward stay. Library and Settings are icons from 860px, Commands only from 540px, where the search field needs the room.
 - **Native chrome:** the window controls are always the system's own. On macOS the cover band is the title bar: the traffic lights sit at its left (the wordmark moves right to clear them) and the band drags the window. On Windows and Linux the system title bar sits above the cover band. Where the system has a window material (Mica on Windows 11, sidebar vibrancy on macOS) it shows faintly through the headword column's paper (65%), as through a native sidebar; the page, the cover band and the narrow-window overlay stay solid. Without one (Windows 10, Linux) the window is solid throughout.
 - **Empty and no-match pages** are never blank: they offer the headword index, recent lookups, the Word Book, another Group that has the word, or a wildcard pattern.
 
@@ -230,31 +247,52 @@ Square-cut, like print. Controls take a 2px corner at most (`sharp`). The one cu
 - **Icon buttons:** 26px square, Faded Ink at rest, ink on a Paper Shade ground on hover; toggled on is solid ink.
 
 ### Inputs / Fields
-- **Search field** uses India Paper by day and Night Field after dark. It is 32px high with serif query text and a search icon on the left. An outlined Commands button sits beside the field, with the shortcut shown when space permits.
+- **Search field** uses India Paper by day and Night Field after dark. It is 32px high with serif query text and a search icon on the left. Commands, Library and Settings sit beside the field as labelled buttons on the cover, Commands with its shortcut when space permits. The one whose page is open has the cover edge's ground and a 2px rule along its foot.
+- **Other text fields** (a name, a filter, a code, a note under the pointer) have a 1px outline in Faded Ink at 70% over the ground, at least 3:1 against it; a hairline is too faint to say where to type. Focused, the outline is ink.
 - **Focus:** a 1px ring in the cover's paper colour. The vermilion caret already says where you are typing.
 
 ### Headword column
-- **Rows** are 26px high with serif headwords. When two or more Dictionaries file a headword, a count appears at the right in tabular figures.
+- **Rows** are 26px high with serif headwords. When two or more Dictionaries file a headword, a count appears at the right in tabular figures, unless the headword needs the room.
+- **Order:** that of the index, which files spellings that differ only in case, accents, kana or Simplified and Traditional characters together. The spelling typed stands first among them, so Enter opens the word as it was typed; the base form of an inflected word follows it.
+- **Long lists** (the index holds millions of headwords) draw only the rows in sight and load as they are scrolled.
 - **Selected:** Paper Shade ground, bold, and a 6px vermilion square in the margin.
 - **Tabs:** sans 12px; the active tab carries a 2px ink rule along its top edge and keeps the same weight as the others.
 
 ### Dictionary section
 - **Header:** the Dictionary name in 【 】 (Title type), a "sample" tag where relevant, then fold and, in the dark theme, an "as authored" switch at the right.
 - **Body:** the Entry, untouched. In the dark theme it is recoloured by default; "as authored" restores the Dictionary's white page inside a 2px-cornered panel.
+- **Keys** work the same with the focus inside an Entry, but for the ones that end, undo or remove something: there Ctrl D saves the word and never takes it out, since a Dictionary's script could have pressed it.
 
 ### Thumb index (signature component)
 - **Notch:** 42 × 46px half-round tab, ink by day and Cloth Notch at night, carrying the Dictionary's one-character mark in bold serif; its name sits to the left in Label type.
+- **Many Dictionaries:** the notches close up to 22px to fit the window, their captions going from two lines to one; past that the index scrolls and keeps the current notch in sight.
 - **Current:** vermilion notch, bold caption. It follows the scroll position; click or Alt + digit jumps.
 - **Motion:** when a Lookup lands, notches seat in from the edge one after another (0.32s, 28ms stagger, exponential ease-out). Hover pulls a notch 3px out.
 
 ### Command palette
 - **Style:** a 560px India Paper sheet, square-cut, with the input over a double rule and commands as 30px rows. A vermilion check marks the current Group, theme and interface language; keyboard hints sit at the right.
-- **Behaviour:** Ctrl K opens it; arrows move; Enter runs; Esc or a click outside closes.
+- **Behaviour:** Ctrl K opens it; arrows move; Enter runs; Esc or a click outside closes. What matches no command is offered as a Lookup.
+
+### Library
+- **Tabs** along the top: All dictionaries, then one per Group, then New Group…. The tab shows that list in its own order; Rename and Delete sit at the right of a Group's.
+- **Rows** (34px, over hairlines): a grip, a checkbox, the Dictionary's mark, its title, its Entry count and size. In All dictionaries the checkbox enables the Dictionary; in a Group it puts the Dictionary in it, and those outside follow below. Shift extends a run, the box in the head ticks all that are shown, and a filter appears from 12 Dictionaries.
+- **Order:** drag the grip, a rule showing where the row would go, or press ↑ ↓ Home End on it.
+- **Below:** the Library Folders, then the files that could not be opened, each with its reason. A Library Folder just chosen brings the reader here at once, while its Dictionaries are still being read.
+
+### Settings
+Rows over hairlines, a label at the left and the control beside it, in three sections: Reading, Mini Window, Your data. A shortcut changes by pressing the new one. Changes take effect, and are kept, at once.
+
+### Word Book
+A tab for each Word Book, the chosen one being where words are saved, then its words as rows over hairlines: headword, note, Dictionary, date. A note is written in its row and kept when the reader leaves it, whichever way; one that could not be kept stays in its field.
+
+### Status line
+- **At rest:** how many Dictionaries answer (which leads to the Library), indexing under way, an update.
+- **Speaking:** it takes the cover's colours to say what the reader's last action did, with Undo where that can be taken back (Ctrl Z does the same). News leaves after 8 seconds, but not while the pointer or the focus is on it; a problem stays until it is dismissed or the reader asks for something else. One they must have seen (damaged files set aside) steps back for news and returns after it. An offer to undo goes as soon as the next change is asked for. A click on the line leaves the caret where it is. What the line shows at rest, a running update included, goes on behind the news. Nothing else in the window reports anything.
 
 ### Mini Window
-- **Style:** a 408 × 468px window with an 8px corner and the Window float shadow: its own cover band with the search field, the page in miniature (24px headword), a 30px thumb index, and a footer with Add to Word Book, Open in main window and the Esc hint.
-- **Placement:** below the selected text, or above it, or beside it, whichever keeps it fully on screen. The pointer stands for the selection (the system does not say where a selection in another application is): the window opens below the pointer's line, above it, or beside the pointer.
-- **Settings:** its two global shortcuts (look up the selection, bring the main window forward) and clipboard watching sit in a "Mini Window" section at the foot of the Library view, as rows over hairlines; a shortcut changes by pressing the new one.
+- **Style:** a 408 × 468px window with an 8px corner and the Window float shadow: its own cover band with the search field, the page in miniature (24px headword), a 30px thumb index, and a footer with Add to Word Book, Open in main window and the Esc hint. Its status line sits under the footer and takes no room until it speaks.
+- **Placement:** below the selected text, or above it, or beside it, whichever keeps it fully on screen. Where the system does not say where the selection is, the pointer stands for it.
+- **On its own:** closing the main window leaves OpenDict running for as long as the Mini Window can be summoned. Ctrl Q quits, as does closing the window once the shortcuts and clipboard watching are off.
 
 ## Do's and Don'ts
 
@@ -272,4 +310,5 @@ Square-cut, like print. Controls take a 2px corner at most (`sharp`). The one cu
 - Preserve the Dictionary's layout and typography. The reader can switch off dark-theme recolouring per Dictionary.
 - **Don't** leave the headword column or the page mostly empty when there are headwords to show.
 - **Don't** use gradients, glass effects or glowing borders; the reader asked for none of them.
+- **Don't** ask "are you sure?". Do it, say so in the status line and offer Undo.
 - **Don't** round controls beyond 2px; only the Mini Window, as a real window, takes 8px.

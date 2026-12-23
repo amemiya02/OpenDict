@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::Result;
-use crate::file::{Key, Kind, Sections};
+use crate::file::{AllKeys, Key, Kind, Sections};
 use crate::header::Header;
 use crate::registration::Registration;
 
@@ -24,19 +24,9 @@ pub struct Mdd {
     /// the file turns out not to be filed in the order they promise.
     by_block: AtomicBool,
     /// Every key, read when `by_block` cannot be relied on, or for listing every path.
-    whole: OnceLock<Whole>,
+    all: OnceLock<AllKeys>,
     /// The last key block decompressed: the resources of one Entry usually share one.
     last_block: Mutex<Option<(usize, Arc<Vec<Key>>)>>,
-}
-
-/// Every key of the file, read in one go.
-struct Whole {
-    /// Every key in file order.
-    keys: Vec<Key>,
-    /// `(normalised path, key index)`, sorted, for lookup by path.
-    sorted: Vec<(String, usize)>,
-    /// Every distinct record start in ascending order: a record ends where the next begins.
-    record_starts: Vec<u64>,
 }
 
 impl Mdd {
@@ -73,7 +63,7 @@ impl Mdd {
             sections,
             hints,
             by_block: AtomicBool::new(in_order),
-            whole: OnceLock::new(),
+            all: OnceLock::new(),
             last_block: Mutex::new(None),
         }
     }
@@ -87,10 +77,10 @@ impl Mdd {
     /// the first time; a file with a damaged key block lists nothing (asking for a
     /// resource with [`Mdd::resource`] reports the damage).
     pub fn resource_paths(&self) -> impl Iterator<Item = &str> {
-        self.whole()
+        self.all()
             .ok()
             .into_iter()
-            .flat_map(|whole| whole.keys.iter().map(|key| key.text.as_str()))
+            .flat_map(|all| all.keys.iter().map(|key| key.text.as_str()))
     }
 
     /// The bytes of the resource at `path`, or `None` when the file does not have it.
@@ -100,29 +90,20 @@ impl Mdd {
     /// URLs taken from HTML first.
     pub fn resource(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let wanted = normalise(path);
-        if self.whole.get().is_none() && self.by_block.load(Ordering::Relaxed) {
+        if self.all.get().is_none() && self.by_block.load(Ordering::Relaxed) {
             match self.find_by_block(&wanted)? {
                 Some(found) => return Ok(found),
                 None => self.by_block.store(false, Ordering::Relaxed),
             }
         }
-        let whole = self.whole()?;
-        let first = whole
-            .sorted
-            .partition_point(|(key, _)| key.as_str() < wanted.as_str());
-        match whole.sorted.get(first) {
-            Some((key, i)) if *key == wanted => {
-                let start = whole.keys[*i].record_offset;
-                let next = whole.record_starts.partition_point(|&s| s <= start);
-                let end = whole
-                    .record_starts
-                    .get(next)
-                    .copied()
-                    .unwrap_or(self.sections.record_stream_len());
-                self.sections.record_bytes(start, end).map(Some)
-            }
-            _ => Ok(None),
-        }
+        let found = self.all()?.filed_under(&wanted).next();
+        found
+            .map(|span| self.sections.record_bytes(span))
+            .transpose()
+    }
+
+    fn all(&self) -> Result<&AllKeys> {
+        self.sections.all_keys(&self.all, normalise)
     }
 
     /// Looks `wanted` up in the key blocks whose hints say they could hold it. `None`
@@ -147,7 +128,7 @@ impl Mdd {
             };
             return self
                 .sections
-                .record_bytes(start, end)
+                .record_bytes(start..end)
                 .map(|b| Some(Some(b)));
         }
         Ok(Some(None))
@@ -208,25 +189,6 @@ impl Mdd {
         let keys = Arc::new(self.sections.key_block(index)?);
         *last = Some((index, Arc::clone(&keys)));
         Ok(keys)
-    }
-
-    /// Every key, read the first time it is needed.
-    fn whole(&self) -> Result<&Whole> {
-        if let Some(whole) = self.whole.get() {
-            return Ok(whole);
-        }
-        let (keys, record_starts) = self.sections.all_keys()?;
-        let mut sorted: Vec<(String, usize)> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| (normalise(&key.text), i))
-            .collect();
-        sorted.sort();
-        Ok(self.whole.get_or_init(|| Whole {
-            keys,
-            sorted,
-            record_starts,
-        }))
     }
 }
 

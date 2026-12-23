@@ -20,7 +20,7 @@ fn several_records_under_one_headword_stay_together_in_one_entry() {
         .unwrap();
 
     let library = Library::open(folder.path()).unwrap();
-    let entries = library.look_up("bank").unwrap();
+    let entries = library.look_up("bank").entries;
 
     let titles: Vec<&str> = entries
         .iter()

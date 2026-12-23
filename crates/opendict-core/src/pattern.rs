@@ -1,53 +1,62 @@
 //! Wildcard patterns: `*` stands for any run of characters, `?` for exactly one.
 
+use crate::signature::Sieve;
+
 /// A query with wildcards in it, matched against index keys.
-pub(crate) struct Pattern {
-    chars: Vec<char>,
-    /// The characters before the first wildcard. Every match starts with them.
-    prefix: String,
+pub(crate) struct Pattern<'a> {
+    pattern: &'a str,
 }
 
-impl Pattern {
+impl<'a> Pattern<'a> {
     /// The pattern in `key`, an index key, if it has a wildcard in it.
-    pub(crate) fn parse(key: &str) -> Option<Pattern> {
-        let first = key.find(['*', '?'])?;
-        Some(Pattern {
-            chars: key.chars().collect(),
-            prefix: key[..first].to_owned(),
-        })
+    pub fn parse(key: &'a str) -> Option<Pattern<'a>> {
+        key.contains(['*', '?']).then_some(Pattern { pattern: key })
     }
 
-    pub(crate) fn prefix(&self) -> &str {
-        &self.prefix
+    /// The characters before the first wildcard. Every match starts with them.
+    pub fn prefix(&self) -> &'a str {
+        self.pattern.split(['*', '?']).next().unwrap_or("")
+    }
+
+    /// What a key's signature must show for the key to match.
+    pub fn sieve(&self) -> Sieve {
+        let fixed = self.pattern.chars().filter(|&c| c != '*').count();
+        let shortest = u32::try_from(fixed).unwrap_or(u32::MAX);
+        let open_ended = self.pattern.contains('*');
+        let letters = self.pattern.chars().filter(|c| !matches!(c, '*' | '?'));
+        Sieve::holding(
+            letters,
+            shortest,
+            if open_ended { u32::MAX } else { shortest },
+        )
     }
 
     /// Whether the whole of `key` matches the pattern.
-    pub(crate) fn matches(&self, key: &str) -> bool {
-        let key: Vec<char> = key.chars().collect();
-        let (mut p, mut k) = (0, 0);
-        // Where the last `*` was, and how much of the key it has taken so far.
-        let mut star: Option<(usize, usize)> = None;
-        while k < key.len() {
-            match self.chars.get(p) {
-                Some('*') => {
-                    star = Some((p, k));
-                    p += 1;
+    pub fn matches(&self, key: &str) -> bool {
+        let (mut pattern, mut rest) = (self.pattern.chars(), key.chars());
+        // What followed the last `*`, and what it has not taken of the key so far.
+        let mut star: Option<(std::str::Chars<'_>, std::str::Chars<'_>)> = None;
+        loop {
+            let at = (pattern.clone(), rest.clone());
+            match (pattern.next(), rest.next()) {
+                (Some('*'), _) => {
+                    rest = at.1;
+                    star = Some((pattern.clone(), rest.clone()));
                 }
-                Some(&c) if c == '?' || c == key[k] => {
-                    p += 1;
-                    k += 1;
-                }
-                _ => match star {
-                    // Let the last `*` take one more character and try again.
-                    Some((star_p, star_k)) => {
-                        star = Some((star_p, star_k + 1));
-                        p = star_p + 1;
-                        k = star_k + 1;
+                (Some(p), Some(c)) if p == '?' || p == c => {}
+                (None, None) => return true,
+                // Let the last `*` take one more character and try again.
+                _ => {
+                    let Some((after, taken)) = &mut star else {
+                        return false;
+                    };
+                    if taken.next().is_none() {
+                        return false;
                     }
-                    None => return false,
-                },
+                    pattern = after.clone();
+                    rest = taken.clone();
+                }
             }
         }
-        self.chars[p..].iter().all(|&c| c == '*')
     }
 }

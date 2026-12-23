@@ -7,6 +7,7 @@
 //! to its own Dictionary's prefix and, unless the reader allowed it for that Dictionary,
 //! off the network.
 
+use opendict_core::without_resource_hints;
 use tauri::http::{Method, Request, Response, StatusCode, header};
 
 use crate::state::AppState;
@@ -124,209 +125,74 @@ fn content_policy(dictionary_id: &str, allow_network: bool) -> Vec<(header::Head
 /// Reports the document's height to the app so the frame can fit its content, hands the
 /// app the reader's clicks on `entry://` and `sound://` links, which the frame cannot
 /// follow itself, passes Esc on (the Mini Window closes on it) and reports shortcut keys
-/// (below). The app accepts only these five message shapes, only from the frame it made,
-/// and checks every field (see EntryFrame.tsx). A link to an anchor in the same Entry
-/// (`entry://#sense2`) stays in the frame. A click the Dictionary's own scripts
-/// already handled (`preventDefault`) is left alone.
+/// (below). A link to an anchor in the same Entry (`entry://#sense2`) stays in the frame,
+/// and one to nowhere (`href=""`) does not load the Entry again. A click the Dictionary's
+/// own scripts already handled (`preventDefault`) is left alone.
+///
+/// The app must not take a Dictionary's script for this one. This one runs first, so the
+/// first thing the frame says is the port it hands over here, and the app listens to that
+/// port alone (see EntryFrame.tsx). Nothing outside this closure can reach the other end:
+/// `say` is bound before any other script could put its own `postMessage` in the way, and
+/// strict mode keeps these functions from a getter that asks who called it
+/// (`Function.prototype.caller`). A key is passed on only if the browser itself made the
+/// event (`isTrusted`). Whether the reader is behind a click only the app can tell, and does.
 ///
 /// Keys pressed in an Entry stay in its document, so the script also reports the keys of
-/// the window's shortcuts (Alt + digit, P, ← or →; Ctrl/⌘ + K, L, D or zoom; `/`), and
-/// keeps them from the frame. Never while the reader types in a field of the Entry or an
-/// IME composes, nor for keys the Dictionary's scripts handled. The app checks each key
-/// against its keyboard map before pressing it again (lib/keymap.ts).
+/// the window's shortcuts (Alt + digit, P or an arrow; Ctrl/⌘ + K, L, D, comma or zoom;
+/// `/`), and keeps them from the frame. Undo and quit are not among them: a script can still
+/// have one key pass for another by changing `KeyboardEvent`. Never while the reader types
+/// in a field of the Entry or an IME composes, nor for keys the Dictionary's scripts
+/// handled. The app checks each key against its keyboard map before pressing it again
+/// (lib/keymap.ts).
 ///
 /// It also takes a new base text size from the app while the Entry is open, so the reader
 /// can change it without reloading the Entry. It accepts that only from the app window
 /// (another Dictionary's frame is a different `source`), and only a whole number of pixels
 /// in range; all it changes is the text-size rule just before the script.
-const FRAME_SCRIPT: &str = r#"(()=>{
-const post=()=>{const b=document.body;parent.postMessage({opendict:"size",height:Math.ceil(Math.max(document.documentElement.getBoundingClientRect().height,b?b.scrollHeight:0))},"*")};
+const FRAME_SCRIPT: &str = r#"(()=>{"use strict";
+const c=new MessageChannel(),say=c.port1.postMessage.bind(c.port1);
+parent.postMessage({opendict:"port"},"*",[c.port2]);
+const post=()=>{const b=document.body;say({opendict:"size",height:Math.ceil(Math.max(document.documentElement.getBoundingClientRect().height,b?b.scrollHeight:0))})};
 new ResizeObserver(post).observe(document.documentElement);addEventListener("load",post);
 addEventListener("click",e=>{
 if(e.defaultPrevented||!(e.target instanceof Element))return;
 const a=e.target.closest("a[href]");if(!a)return;
-const href=a.getAttribute("href").trim(),m=/^(entry|sound):\/\//i.exec(href);if(!m)return;
-e.preventDefault();
+const href=a.getAttribute("href").trim(),m=/^(entry|sound):\/\//i.exec(href);
+if(m||!href)e.preventDefault();if(!m)return;
 const kind=m[1].toLowerCase(),rest=href.slice(m[0].length);
 if(kind==="entry"&&rest.charAt(0)==='#'){let id=rest.slice(1);try{id=decodeURIComponent(id)}catch{}
 const t=document.getElementById(id)||document.getElementsByName(id)[0];if(t)t.scrollIntoView();return}
-parent.postMessage({opendict:kind==="entry"?"link":"sound",href},"*")});
+say({opendict:kind==="entry"?"link":"sound",href})});
 addEventListener("keydown",e=>{
 if(e.defaultPrevented||e.isComposing||e.keyCode===229||!e.isTrusted)return;
 const t=e.target,typing=t instanceof Element&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
-const alt=e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&/^(Digit[1-9]|Numpad[1-9]|KeyP|ArrowLeft|ArrowRight)$/.test(e.code);
-const mod=(e.ctrlKey||e.metaKey)&&!e.altKey&&(/^[kld=+0-]$/i.test(e.key)||/^Numpad(Add|Subtract|0)$/.test(e.code));
+const alt=e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&/^(Digit[1-9]|Numpad[1-9]|KeyP|Arrow(Left|Right|Up|Down))$/.test(e.code);
+const mod=(e.ctrlKey||e.metaKey)&&!e.altKey&&(/^[kld=+0,-]$/i.test(e.key)||/^Numpad(Add|Subtract|0)$/.test(e.code));
 const slash=e.key==="/"&&!e.ctrlKey&&!e.metaKey&&!e.altKey;
 if(typing||!(alt||mod||slash))return;
 e.preventDefault();
-parent.postMessage({opendict:"key",key:e.key,code:e.code,altKey:e.altKey,ctrlKey:e.ctrlKey,metaKey:e.metaKey,shiftKey:e.shiftKey},"*")});
+say({opendict:"key",key:e.key,code:e.code,altKey:e.altKey,ctrlKey:e.ctrlKey,metaKey:e.metaKey,shiftKey:e.shiftKey})});
 const ts=document.currentScript.previousElementSibling;
 addEventListener("message",e=>{const d=e.data;if(e.source!==parent||!d||d.opendict!=="textSize")return;
 const n=d.size;if(Number.isInteger(n)&&n>=10&&n<=32)ts.textContent=":where(html){font-size:"+n+"px}"});
-addEventListener("keydown",e=>{if(e.key==="Escape"&&!e.isComposing&&!e.defaultPrevented)parent.postMessage({opendict:"escape"},"*")});
+addEventListener("keydown",e=>{if(e.key==="Escape"&&e.isTrusted&&!e.isComposing&&!e.defaultPrevented)say({opendict:"escape"})});
 })();"#;
 
-/// Takes WebRTC away from the Entry before any of its scripts run. A peer connection
+/// Takes WebRTC away from a document before any of its scripts run. A peer connection
 /// reaches the network (STUN, TURN, peers) past every content security policy, so an
 /// Entry never has one, network access or not. Every `RTC…` interface object on the
-/// window is replaced by a fixed `undefined`. Frames the Entry makes cannot load anything
-/// (`frame-src 'none'`), so there is no fresh window to take the constructors from.
+/// window is replaced by a fixed `undefined`. It stands first in every Entry document, and
+/// [`frame_guard`] runs it in the frames an Entry makes.
 const WEBRTC_LOCKDOWN: &str = r#"for(const n of Object.getOwnPropertyNames(window))if(/^(webkit)?RTC/.test(n))try{Object.defineProperty(window,n,{value:undefined,writable:false,configurable:false})}catch{}
 "#;
 
-/// The `rel` keywords of `<link>` that make the engine open connections or fetch ahead on
-/// its own. Chromium opens a connection for `preconnect` whatever the content security
-/// policy says, so a Dictionary without network access could still reach a host.
-const RESOURCE_HINTS: &[&str] = &[
-    "preconnect",
-    "dns-prefetch",
-    "prefetch",
-    "prerender",
-    "preload",
-    "modulepreload",
-];
-
-/// Entry HTML without its resource hints: every `<link>` tag whose `rel` names one is
-/// left out. Tags are read the way an HTML tokenizer reads them (any letter case,
-/// attributes split by white space or `/`, quoted or bare values, character references
-/// in values), so a hint cannot hide from this and still work. A `<link` inside a
-/// comment or script text is treated as a tag too; that only removes a hint that was
-/// never going to take effect.
-fn without_resource_hints(html: &str) -> std::borrow::Cow<'_, str> {
-    let bytes = html.as_bytes();
-    let mut out = String::new();
-    let mut copied = 0;
-    let mut at = 0;
-    while let Some(found) = html[at..].find('<') {
-        let start = at + found;
-        at = start + 1;
-        let name_end = start + 5;
-        let is_link = bytes.len() >= name_end
-            && bytes[start + 1..name_end].eq_ignore_ascii_case(b"link")
-            && bytes
-                .get(name_end)
-                .is_none_or(|b| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>'));
-        if !is_link {
-            continue;
-        }
-        let (end, rel) = link_tag(html, name_end);
-        let hint = rel.is_some_and(|rel| {
-            decode_references(&rel)
-                .split(['\t', '\n', '\x0c', '\r', ' '])
-                .any(|token| {
-                    RESOURCE_HINTS
-                        .iter()
-                        .any(|hint| token.eq_ignore_ascii_case(hint))
-                })
-        });
-        if hint {
-            out.push_str(&html[copied..start]);
-            copied = end;
-        }
-        at = end.max(at);
-    }
-    if copied == 0 {
-        return std::borrow::Cow::Borrowed(html);
-    }
-    out.push_str(&html[copied..]);
-    std::borrow::Cow::Owned(out)
-}
-
-/// Reads the attributes of a tag from `from` (just after its name) to just past its `>`
-/// (or the end of the text); returns that position and the first `rel` value.
-fn link_tag(html: &str, from: usize) -> (usize, Option<String>) {
-    let bytes = html.as_bytes();
-    let space = |b: u8| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
-    let mut rel = None;
-    let mut at = from;
-    loop {
-        while at < bytes.len() && (space(bytes[at]) || bytes[at] == b'/') {
-            at += 1;
-        }
-        if at >= bytes.len() {
-            return (bytes.len(), rel);
-        }
-        if bytes[at] == b'>' {
-            return (at + 1, rel);
-        }
-        // The name: up to white space, `/`, `>` or `=` (a leading `=` belongs to it).
-        let name_start = at;
-        at += 1;
-        while at < bytes.len() && !space(bytes[at]) && !matches!(bytes[at], b'/' | b'>' | b'=') {
-            at += 1;
-        }
-        let name = &html[name_start..at];
-        while at < bytes.len() && space(bytes[at]) {
-            at += 1;
-        }
-        let mut value = None;
-        if bytes.get(at) == Some(&b'=') {
-            at += 1;
-            while at < bytes.len() && space(bytes[at]) {
-                at += 1;
-            }
-            match bytes.get(at) {
-                Some(&quote @ (b'"' | b'\'')) => {
-                    let value_start = at + 1;
-                    let value_end = html[value_start..]
-                        .find(quote as char)
-                        .map_or(bytes.len(), |i| value_start + i);
-                    value = Some(&html[value_start..value_end]);
-                    at = (value_end + 1).min(bytes.len());
-                }
-                _ => {
-                    let value_start = at;
-                    while at < bytes.len() && !space(bytes[at]) && bytes[at] != b'>' {
-                        at += 1;
-                    }
-                    value = Some(&html[value_start..at]);
-                }
-            }
-        }
-        if rel.is_none() && name.eq_ignore_ascii_case("rel") {
-            rel = Some(value.unwrap_or("").to_owned());
-        }
-    }
-}
-
-/// `text` with its numeric character references (`&#99;`, `&#x63;`, with or without the
-/// `;`) decoded. Named references cannot spell a letter, digit or `-`, so a `rel`
-/// keyword spelt with one is no keyword.
-fn decode_references(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("&#") {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 2..];
-        let (hex, digits) = match after.strip_prefix(['x', 'X']) {
-            Some(digits) => (true, digits),
-            None => (false, after),
-        };
-        let len = digits
-            .bytes()
-            .take_while(|b| {
-                if hex {
-                    b.is_ascii_hexdigit()
-                } else {
-                    b.is_ascii_digit()
-                }
-            })
-            .count();
-        let value = u32::from_str_radix(&digits[..len], if hex { 16 } else { 10 }).ok();
-        match value.and_then(char::from_u32).filter(|_| len > 0) {
-            Some(c) => {
-                out.push(c);
-                let consumed = &digits[len..];
-                rest = consumed.strip_prefix(';').unwrap_or(consumed);
-            }
-            None => {
-                out.push_str("&#");
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// Runs [`WEBRTC_LOCKDOWN`] in every frame of every window. An Entry's script can give a
+/// frame a document of its own (`srcdoc`, which no policy forbids) with a script in it,
+/// and there finds a fresh set of constructors.
+pub fn frame_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("frame-guard")
+        .js_init_script_on_all_frames(WEBRTC_LOCKDOWN)
+        .build()
 }
 
 /// Wraps Entry HTML in a document with the reader's base text size and CJK font defaults.
@@ -478,24 +344,15 @@ mod tests {
             .entry("cat", "<p>cat</p>")
             .entry(
                 "hint",
-                concat!(
-                    r#"<LINK REL="Pre&#99;onnect" href="https://hinted.invalid/">"#,
-                    r#"<link rel=stylesheet href="preload.css">"#,
-                    r#"<link/rel="icon dns-prefetch"/href=//prefetched.invalid>"#,
-                    r#"<link href="https://later.invalid/" rel='modulepreload'>"#,
-                    "<p>hint</p>",
-                ),
+                "<link rel=preconnect href=//hinted.invalid><p>hint</p>",
             )
             .write_to(library.join("plain.mdx"))
             .unwrap();
         let state = AppState::load(&folder.path().join("data"), Some(library));
         let id = |title: &str| {
             let view = state.library();
-            view.dictionaries
-                .into_iter()
-                .find(|d| d.title == title)
-                .unwrap()
-                .id
+            let mut dictionaries = view.dictionaries.iter();
+            dictionaries.find(|d| d.title == title).unwrap().id.clone()
         };
         let (illustrated, plain) = (id("Illustrated"), id("Plain"));
         Fixture {
@@ -589,7 +446,9 @@ mod tests {
     #[test]
     fn an_entry_document_takes_the_readers_text_size_as_its_base_size() {
         let f = fixture();
-        f.state.set_text_size(20).unwrap();
+        f.state
+            .change_appearance(opendict_core::AppearanceChange::TextSize(20))
+            .unwrap();
 
         let response = get(&f.state, &entry_url(&f.plain, "cat"));
 
@@ -606,14 +465,11 @@ mod tests {
         let response = get(&f.state, &entry_url(&f.plain, "hint"));
 
         let body = String::from_utf8(response.body().clone()).unwrap();
-        for host in ["hinted.invalid", "prefetched.invalid", "later.invalid"] {
-            assert!(!body.contains(host), "{host}: {body}");
-        }
+        // Which ones count as hints is the core's business (tests/resource_hints.rs).
         assert!(
-            body.contains(r#"<link rel=stylesheet href="preload.css">"#),
+            body.contains("<p>hint</p>") && !body.contains("<link"),
             "{body}"
         );
-        assert!(body.contains("<p>hint</p>"), "{body}");
     }
 
     #[test]
@@ -638,7 +494,7 @@ mod tests {
         let shown: Vec<_> = f
             .state
             .look_up("cat")
-            .unwrap()
+            .entries
             .into_iter()
             .map(|e| (e.dictionary_title, e.as_authored))
             .collect();
@@ -656,8 +512,8 @@ mod tests {
     fn look_up_offers_the_first_audio_of_each_entry_for_pronouncing() {
         let f = fixture();
 
-        let meow = f.state.look_up("meow").unwrap();
-        let cat = f.state.look_up("cat").unwrap();
+        let meow = f.state.look_up("meow").entries;
+        let cat = f.state.look_up("cat").entries;
 
         assert_eq!(meow[0].sound.as_deref(), Some("meow.mp3"));
         assert_eq!(cat[0].sound, None);
@@ -668,7 +524,7 @@ mod tests {
         let f = fixture();
         f.state.set_allow_network(&f.plain, true).unwrap();
 
-        let entries = f.state.look_up("cat").unwrap();
+        let entries = f.state.look_up("cat").entries;
 
         let shown: Vec<_> = entries
             .iter()

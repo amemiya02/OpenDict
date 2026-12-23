@@ -46,7 +46,7 @@ The installers are currently unsigned. If you downloaded yours from the official
 
 ## Quick start
 
-1. Open **Manage → Add folder…** and choose a folder containing your `.mdx` files. Keep companion `.mdd` files beside them. OpenDict indexes the files in place and ships without dictionaries.
+1. Open **Library → Add folder…** and choose a folder containing your `.mdx` files. Keep companion `.mdd` files beside them. OpenDict indexes the files in place and ships without dictionaries.
 2. Type a word in the search box. Use **↑** and **↓** to move through suggestions and **Enter** to look up the selected word.
 3. Click a dictionary in the right-hand index to jump to its entry. Open **Commands** with **Ctrl+K** (**⌘K** on macOS) to change settings or run common actions.
 
@@ -56,7 +56,9 @@ You can group dictionaries by language or task, search with wildcards, revisit l
 
 ### Look up selected text in the Mini Window
 
-Select a word in another app and press the **Look up the selection** shortcut. OpenDict shows the result beside the selection. Press **Esc** to return to your reading. Find or change the shortcut under **Manage → Mini Window**.
+Select a word in another app and press the **Look up the selection** shortcut. OpenDict shows the result beside the selection. Press **Esc** to return to your reading. Find or change the shortcut under **Settings → Mini Window**.
+
+So that the shortcut goes on working, OpenDict keeps running when you close its main window. To quit, press **Ctrl+Q** (**⌘Q** on macOS) in the main window. If you turn the shortcuts and clipboard watching off, closing the window quits.
 
 <p align="center">
   <img src="docs/screenshots/mini-window.png" width="360" alt="OpenDict’s dark Mini Window showing a definition and an option to open it in the main window">
@@ -64,9 +66,9 @@ Select a word in another app and press the **Look up the selection** shortcut. O
 
 ### Save words and notes
 
-Use **Add to Word Book** to keep a word. The **Word Book** tab lets you organize saved words into named books, add notes, and export to CSV or TSV.
+Use **Add to Word Book** to keep a word. Under **Word Book → Manage** you can organize saved words into named books, add notes, and export to CSV or TSV.
 
-[![A Word Book with four saved words, personal notes, dictionary sources, and CSV and TSV export buttons](docs/screenshots/word-book.png)](docs/screenshots/word-book.png)
+[![A Word Book with four saved words, personal notes, and dictionary sources](docs/screenshots/word-book.png)](docs/screenshots/word-book.png)
 
 ## Develop
 
@@ -94,6 +96,8 @@ OPENDICT_LIBRARY_FOLDER="$(cd ../../sample-library && pwd)" npm run tauri -- dev
 $env:OPENDICT_LIBRARY_FOLDER = (Resolve-Path '../../sample-library').Path
 npm.cmd run tauri -- dev
 ```
+
+Development builds keep their data in a folder of their own, apart from that of an installed OpenDict.
 
 Run the interface checks and build it before running the Rust workspace tests.
 

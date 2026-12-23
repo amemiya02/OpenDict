@@ -8,7 +8,12 @@
 //! 2. a phonetic transcription between slashes (`/ˈserɪf/`), recognised by its IPA letters;
 //! 3. a Japanese reading in kana before the headword's brackets (`たべる【食べる】`).
 //!
+//! What it finds must also be able to be the headword's: a bilingual Dictionary marks the
+//! pinyin of its translations and examples just as others mark the headword's own.
+//!
 //! The result is plain text, never markup.
+
+use crate::markup::{Piece, Pieces, Tag, decode, pieces};
 
 /// Class names Dictionaries give the element that holds a pronunciation. Compared without
 /// regard to case.
@@ -31,54 +36,108 @@ const MARKS: &[&str] = &[
 const MAX_CHARS: usize = 64;
 /// The longest transcription looked for between slashes.
 const MAX_SLASHED: usize = 48;
+/// How far into a marked element to read before giving it up as something longer.
+const MAX_PIECES: usize = 64;
+const MAX_BYTES: usize = 1024;
 
-/// How the headword is said, as this Entry's HTML shows it, if it shows it plainly.
-pub fn pronunciation(html: &str) -> Option<String> {
-    let tokens = tokenize(html);
-    marked(&tokens)
-        .or_else(|| slashed(&tokens))
-        .or_else(|| reading(&tokens))
+/// How `headword` is said, as this Entry's HTML shows it, if it shows it plainly.
+pub fn pronunciation(headword: &str, html: &str) -> Option<String> {
+    let reading = reading(html);
+    let most = most_tones(headword, reading.is_some());
+    marked(html, |said| most.is_none_or(|most| tones(said) <= most))
+        .or_else(|| slashed(&all_text(html)))
+        .or(reading)
 }
 
-/// The text of the first element marked as a pronunciation that holds a short one.
-fn marked(tokens: &[Token]) -> Option<String> {
-    for (start, token) in tokens.iter().enumerate() {
-        let Token::Open { marked: true, .. } = token else {
-            continue;
-        };
-        let mut depth = 0usize;
-        let mut text = String::new();
-        for inner in &tokens[start..] {
-            match inner {
-                Token::Open { .. } => depth += 1,
-                Token::Close => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                Token::Text(t) => text.push_str(t),
-            }
-        }
-        if let Some(found) = short(&text) {
+/// The most tone marks how `headword` is said can have, or `None` if they mean nothing.
+/// Pinyin gives itself away by them, with one for nearly every syllable and a syllable for
+/// every Han character: a Japanese word has none, a Chinese one no more than characters.
+fn most_tones(headword: &str, japanese: bool) -> Option<usize> {
+    let han = headword.chars().filter(|&c| is_han(c)).count();
+    if japanese || headword.chars().any(is_kana) {
+        return Some(0);
+    }
+    (han > 0).then_some(han)
+}
+
+fn tones(said: &str) -> usize {
+    said.chars()
+        .filter(|&c| "āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ".contains(c))
+        .count()
+}
+
+/// The text of the first element marked as a pronunciation that holds a short one which
+/// `may_be` the headword's.
+fn marked(html: &str, may_be: impl Fn(&str) -> bool) -> Option<String> {
+    let mut pieces = pieces(html);
+    while let Some(piece) = pieces.next() {
+        if matches!(piece, Piece::Open(tag) if is_marked(&tag))
+            // Reads ahead on a copy: a marked element with more in it than a
+            // pronunciation may hold the one that counts.
+            && let Some(found) = contents(pieces.clone())
+            && may_be(&found)
+        {
             return Some(found);
         }
     }
     None
 }
 
+/// The text of the element whose contents start at `pieces`, if it is short.
+fn contents(pieces: Pieces<'_>) -> Option<String> {
+    let mut text = String::new();
+    let mut depth = 1;
+    for (read, piece) in pieces.enumerate() {
+        match piece {
+            Piece::Open(_) => depth += 1,
+            Piece::Close => depth -= 1,
+            Piece::Alone(_) => {}
+            Piece::Text(more) if text.len() + more.len() <= MAX_BYTES => {
+                text.push_str(&decode(more));
+            }
+            Piece::Text(_) => return None,
+        }
+        if depth == 0 {
+            break;
+        }
+        if read == MAX_PIECES {
+            return None;
+        }
+    }
+    short(&text)
+}
+
+/// Whether the tag marks its element as a pronunciation.
+fn is_marked(tag: &Tag<'_>) -> bool {
+    tag.attribute("class").is_some_and(|classes| {
+        classes
+            .split_whitespace()
+            .any(|class| MARKS.iter().any(|mark| class.eq_ignore_ascii_case(mark)))
+    }) || tag
+        .attribute("data-type")
+        .is_some_and(|kind| kind.trim() == "発音")
+}
+
+fn all_text(html: &str) -> String {
+    let mut text = String::new();
+    for piece in pieces(html) {
+        if let Piece::Text(more) = piece {
+            text.push_str(&decode(more));
+        }
+    }
+    text
+}
+
 /// The first `/…/` in the Entry's text that holds IPA letters.
-fn slashed(tokens: &[Token]) -> Option<String> {
-    let text = all_text(tokens);
-    let mut rest = text.as_str();
+fn slashed(text: &str) -> Option<String> {
+    let mut rest = text;
     while let Some(open) = rest.find('/') {
         let after = &rest[open + 1..];
         let close = after.find('/')?;
         let inner = &after[..close];
-        if !inner.trim().is_empty()
+        if inner.chars().any(is_ipa_letter)
             && inner.chars().count() <= MAX_SLASHED
             && !inner.contains('\n')
-            && inner.chars().any(is_ipa_letter)
         {
             return short(&format!("/{}/", inner.trim()));
         }
@@ -88,22 +147,23 @@ fn slashed(tokens: &[Token]) -> Option<String> {
 }
 
 /// The kana before `【` when the Entry opens with its headword written the Japanese way.
-fn reading(tokens: &[Token]) -> Option<String> {
-    let text = all_text(tokens);
-    let text = text.trim_start();
-    let (kana, _) = text.split_once('【')?;
-    let kana = kana.trim();
-    (!kana.is_empty() && kana.chars().all(is_kana)).then(|| kana.to_owned())
-}
-
-fn all_text(tokens: &[Token]) -> String {
-    tokens
-        .iter()
-        .filter_map(|token| match token {
-            Token::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
+fn reading(html: &str) -> Option<String> {
+    let mut kana = String::new();
+    for piece in pieces(html) {
+        let Piece::Text(more) = piece else { continue };
+        for c in decode(more).chars() {
+            match c {
+                '【' => {
+                    let kana = kana.trim();
+                    return (!kana.is_empty() && kana.chars().all(is_kana))
+                        .then(|| kana.to_owned());
+                }
+                c if is_kana(c) || c.is_whitespace() => kana.push(c),
+                _ => return None,
+            }
+        }
+    }
+    None
 }
 
 /// `text` with its white space collapsed, if it is short enough to be a pronunciation.
@@ -120,195 +180,12 @@ fn is_ipa_letter(c: char) -> bool {
         || ('\u{0250}'..='\u{02AF}').contains(&c)
 }
 
+fn is_han(c: char) -> bool {
+    // The unified ideographs with their extensions, and 々.
+    matches!(c, '々' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
 fn is_kana(c: char) -> bool {
     // Hiragana, then Katakana (with ・ and ー).
     matches!(c, '\u{3041}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}')
-}
-
-#[derive(Debug)]
-enum Token {
-    /// A start tag that will be closed: void elements and `<x/>` are not tokens.
-    Open {
-        marked: bool,
-    },
-    Close,
-    Text(String),
-}
-
-/// Enough of HTML to find text and elements: tags, comments, and the content of `script`
-/// and `style` (skipped). Never fails; odd markup gives odd but bounded results.
-fn tokenize(html: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut rest = html;
-    while !rest.is_empty() {
-        let Some(lt) = rest.find('<') else {
-            tokens.push(Token::Text(decode(rest)));
-            break;
-        };
-        if lt > 0 {
-            tokens.push(Token::Text(decode(&rest[..lt])));
-        }
-        rest = &rest[lt..];
-        if let Some(comment) = rest.strip_prefix("<!--") {
-            rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
-            continue;
-        }
-        let end = tag_end(rest);
-        let tag = &rest[1..end.saturating_sub(1).max(1)];
-        rest = &rest[end..];
-        if let Some(name) = tag.strip_prefix('/') {
-            if !is_void(&tag_name(name)) {
-                tokens.push(Token::Close);
-            }
-            continue;
-        }
-        let name = tag_name(tag);
-        if name.is_empty() || name.starts_with('!') || name.starts_with('?') {
-            continue; // <!DOCTYPE …>, <?xml …?>, or a stray "<"
-        }
-        if name == "script" || name == "style" {
-            let close = format!("</{name}");
-            let lower = rest.to_ascii_lowercase();
-            rest = match lower.find(&close) {
-                Some(at) => &rest[at + tag_end(&rest[at..])..],
-                None => "",
-            };
-            continue;
-        }
-        if is_void(&name) || tag.trim_end().ends_with('/') {
-            continue;
-        }
-        tokens.push(Token::Open {
-            marked: is_marked(tag),
-        });
-    }
-    tokens
-}
-
-/// The index just past the `>` that ends the tag at the start of `text`, minding quotes.
-fn tag_end(text: &str) -> usize {
-    let mut quote = None;
-    for (i, c) in text.char_indices().skip(1) {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '>') => return i + 1,
-            (None, _) => {}
-        }
-    }
-    text.len()
-}
-
-fn tag_name(tag: &str) -> String {
-    tag.trim_start()
-        .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-fn is_void(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
-
-/// Whether the tag's attributes mark the element as a pronunciation.
-fn is_marked(tag: &str) -> bool {
-    attributes(tag).any(|(name, value)| match name.as_str() {
-        "class" => value
-            .split_whitespace()
-            .any(|class| MARKS.iter().any(|mark| class.eq_ignore_ascii_case(mark))),
-        "data-type" => value.trim() == "発音",
-        _ => false,
-    })
-}
-
-/// The tag's attributes, names lowercased.
-fn attributes(tag: &str) -> impl Iterator<Item = (String, String)> + '_ {
-    let mut rest = tag.trim_start();
-    // Skip the element's name.
-    rest = rest.trim_start_matches(|c: char| !c.is_whitespace() && c != '/');
-    std::iter::from_fn(move || {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
-        if rest.is_empty() {
-            return None;
-        }
-        let name_end = rest
-            .find(|c: char| c.is_whitespace() || c == '=' || c == '/')
-            .unwrap_or(rest.len());
-        let name = rest[..name_end].to_ascii_lowercase();
-        rest = rest[name_end..].trim_start();
-        let Some(after) = rest.strip_prefix('=') else {
-            return Some((name, String::new()));
-        };
-        let after = after.trim_start();
-        let (value, remainder) = match after.chars().next() {
-            Some(q @ ('"' | '\'')) => {
-                let body = &after[1..];
-                let end = body.find(q).unwrap_or(body.len());
-                (&body[..end], body.get(end + 1..).unwrap_or(""))
-            }
-            _ => {
-                let end = after.find(char::is_whitespace).unwrap_or(after.len());
-                (&after[..end], &after[end..])
-            }
-        };
-        rest = remainder;
-        Some((name, decode(value)))
-    })
-}
-
-/// `text` with character references replaced; unknown ones are left as written.
-fn decode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp..];
-        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let name = &rest[1..end];
-            let c = match name {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some('\u{a0}'),
-                _ => name
-                    .strip_prefix("#x")
-                    .or_else(|| name.strip_prefix("#X"))
-                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    .or_else(|| name.strip_prefix('#').and_then(|dec| dec.parse().ok()))
-                    .and_then(char::from_u32),
-            };
-            c.map(|c| (c, end))
-        });
-        match decoded {
-            Some((c, end)) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }

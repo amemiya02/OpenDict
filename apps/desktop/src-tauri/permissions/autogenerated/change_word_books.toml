@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-change-word-books"
+description = "Enables the change_word_books command without any pre-configured scope."
+commands.allow = ["change_word_books"]
+
+[[permission]]
+identifier = "deny-change-word-books"
+description = "Denies the change_word_books command without any pre-configured scope."
+commands.deny = ["change_word_books"]

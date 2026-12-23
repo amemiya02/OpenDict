@@ -43,7 +43,7 @@ fn lemma(from: &str, to: &str) -> Option<Lemma> {
 fn an_inflected_form_finds_its_base_headword_first_with_a_note() {
     let (_folder, library) = library_of(&["apple", "serendipity", "serene", "shadow"]);
 
-    let suggestions = library.suggest("serendipities", 10).unwrap();
+    let suggestions = library.suggest("serendipities", 10);
 
     assert_eq!(suggestions.lemma, lemma("serendipities", "serendipity"));
     assert_eq!(
@@ -57,7 +57,7 @@ fn an_inflected_form_finds_its_base_headword_first_with_a_note() {
 fn a_verb_form_finds_its_verb() {
     let (_folder, library) = library_of(&["rumour", "run", "rune", "runner", "rush"]);
 
-    let suggestions = library.suggest("running", 3).unwrap();
+    let suggestions = library.suggest("running", 3);
 
     assert_eq!(suggestions.lemma, lemma("running", "run"));
     assert_eq!(headwords(&suggestions.items), ["run", "rune", "runner"]);
@@ -67,7 +67,7 @@ fn a_verb_form_finds_its_verb() {
 fn a_query_that_is_itself_a_headword_stays_first() {
     let (_folder, library) = library_of(&["run", "runs", "runway"]);
 
-    let suggestions = library.suggest("runs", 10).unwrap();
+    let suggestions = library.suggest("runs", 10);
 
     assert_eq!(headwords(&suggestions.items), ["runs", "run", "runway"]);
     assert_eq!(suggestions.lemma, lemma("runs", "run"));
@@ -86,8 +86,10 @@ fn the_base_form_is_offered_only_when_an_enabled_dictionary_files_it() {
         .id
         .clone();
 
-    library.set_enabled(&b, false).unwrap();
-    let suggestions = library.suggest("serendipities", 10).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&b), false)
+        .unwrap();
+    let suggestions = library.suggest("serendipities", 10);
 
     assert_eq!(suggestions.lemma, None);
     assert!(suggestions.miss);
@@ -104,11 +106,7 @@ fn wrong_lemmas<'a>(cases: &[(&'a str, &'a str)], distractors: &[&str]) -> Vec<(
     cases
         .iter()
         .filter_map(|&(form, base)| {
-            let found = library
-                .suggest(form, 5)
-                .unwrap()
-                .lemma
-                .map(|lemma| lemma.to);
+            let found = library.suggest(form, 5).lemma.map(|lemma| lemma.to);
             (found.as_deref() != Some(base)).then(|| (form, format!("{found:?}, not {base}")))
         })
         .collect()
@@ -150,9 +148,9 @@ fn english_rules_cover_plurals_verb_forms_comparison_and_irregular_forms() {
 fn an_ending_common_in_base_forms_is_not_undone_when_the_query_is_a_headword() {
     let (_folder, library) = library_of(&["numb", "number", "numbest"]);
 
-    assert_eq!(library.suggest("number", 10).unwrap().lemma, None);
+    assert_eq!(library.suggest("number", 10).lemma, None);
     assert_eq!(
-        library.suggest("numbers", 10).unwrap().lemma,
+        library.suggest("numbers", 10).lemma,
         lemma("numbers", "number")
     );
 }
@@ -161,8 +159,8 @@ fn an_ending_common_in_base_forms_is_not_undone_when_the_query_is_a_headword() {
 fn a_japanese_conjugated_form_finds_its_dictionary_form() {
     let (_folder, library) = library_of(&["食べる", "食べ物", "儚い", "儚さ"]);
 
-    let ate = library.suggest("食べた", 10).unwrap();
-    let fleetingly = library.suggest("儚く", 10).unwrap();
+    let ate = library.suggest("食べた", 10);
+    let fleetingly = library.suggest("儚く", 10);
 
     assert_eq!(ate.lemma, lemma("食べた", "食べる"));
     assert_eq!(headwords(&ate.items)[0], "食べる");
@@ -214,7 +212,7 @@ fn a_noun_that_took_suru_finds_the_noun() {
     let (_folder, library) = library_of(&["散歩", "散策"]);
 
     assert_eq!(
-        library.suggest("散歩しました", 10).unwrap().lemma,
+        library.suggest("散歩しました", 10).lemma,
         lemma("散歩しました", "散歩")
     );
 }

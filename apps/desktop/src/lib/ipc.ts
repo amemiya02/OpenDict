@@ -1,7 +1,11 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+/**
+ * Everything the interface asks of the shell. Nothing else in the interface calls it (the
+ * linter sees to that). The shapes mirror apps/desktop/src-tauri/src/ipc.rs.
+ */
 
-// Mirrors of the shapes the Tauri commands return (apps/desktop/src-tauri/src/state.rs).
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { quietly } from "./quietly";
 
 export interface Entry {
   /** The key of the Dictionary this Entry came from. */
@@ -20,12 +24,19 @@ export interface Entry {
   asAuthored: boolean;
 }
 
+/** What the Dictionaries say about a headword. */
+export interface Answers {
+  entries: Entry[];
+  /** The Dictionaries that could not be read. */
+  failures: { dictionaryTitle: string; reason: string }[];
+}
+
 export type Theme = "system" | "light" | "dark";
 
 /** The interface languages there are catalogues for. */
 export type Language = "zh-CN" | "en" | "ja";
 
-/** How the page reads; the shell keeps it in the reader's preferences. */
+/** How the page reads; the shell keeps it in the reader's preferences, within limits of its own. */
 export interface Appearance {
   theme: Theme;
   /** In the dark theme, every Dictionary shows as authored unless the reader chose otherwise for it. */
@@ -34,9 +45,12 @@ export interface Appearance {
   textSize: number;
   /** Page zoom, in percent. */
   zoom: number;
-  /** The interface language the reader chose; null follows the system language. */
+  /** The interface language the reader chose; without one, the system's. */
   language?: Language | null;
 }
+
+/** A change to one part of the appearance; the others stay as they are, whichever window changed them last. */
+export type AppearanceChange = { theme: Theme } | { allAsAuthored: boolean } | { textSize: number } | { zoom: number } | { language: Language | null };
 
 /** One headword in the headword column. */
 export interface Suggestion {
@@ -62,6 +76,8 @@ export interface Suggestions {
 export interface LibraryFolder {
   path: string;
   dictionaryCount: number;
+  /** Its subfolders that could not be read. */
+  unreadable: string[];
   /** Why the folder could not be read, if it could not. */
   problem: string | null;
 }
@@ -144,129 +160,6 @@ export interface Elsewhere {
   headword: string;
 }
 
-/** The window's native chrome, as the shell built it (apps/desktop/src-tauri/src/window.rs). */
-export interface WindowChrome {
-  platform: "windows" | "macos" | "linux";
-  /** The system material behind the window (Mica, macOS vibrancy), if one took. */
-  material: "mica" | "vibrancy" | null;
-}
-
-export function windowChrome(): Promise<WindowChrome> {
-  return invoke("window_chrome");
-}
-
-export function lookUp(headword: string): Promise<Entry[]> {
-  return invoke<Entry[]>("look_up", { headword });
-}
-
-export function suggest(query: string, limit: number): Promise<Suggestions> {
-  return invoke<Suggestions>("suggest", { query, limit });
-}
-
-/**
- * The headword column for `query` continued: up to `limit` more suggestions after
- * `headword`. A pattern's column continues with its matches, any other through the index.
- */
-export function headwordsAfter(query: string, headword: string, limit: number): Promise<Suggestion[]> {
-  return invoke<Suggestion[]>("headwords_after", { query, headword, limit });
-}
-
-export function getLibrary(): Promise<Library> {
-  return invoke<Library>("library");
-}
-
-/** Opens the system folder dialog; resolves to null when the reader cancels it. */
-export function addLibraryFolder(): Promise<Library | null> {
-  return invoke<Library | null>("add_library_folder");
-}
-
-export function removeLibraryFolder(path: string): Promise<Library> {
-  return invoke<Library>("remove_library_folder", { path });
-}
-
-export function rescanLibrary(): Promise<Library> {
-  return invoke<Library>("rescan_library");
-}
-
-export function setDictionaryEnabled(id: string, enabled: boolean): Promise<Library> {
-  return invoke<Library>("set_dictionary_enabled", { id, enabled });
-}
-
-/** Indexes the Dictionaries still waiting for their index. */
-export function indexLibrary(): Promise<Library> {
-  return invoke<Library>("index_library");
-}
-
-/** Stops indexing; Dictionaries not yet indexed wait until indexing starts again. */
-export function cancelIndexing(): Promise<void> {
-  return invoke<void>("cancel_indexing");
-}
-
-/** Calls `handler` with the Library whenever the shell reports a change (indexing progress). */
-export function onLibraryChanged(handler: (library: Library) => void): Promise<UnlistenFn> {
-  return listen<Library>("library", (event) => handler(event.payload));
-}
-
-export function moveDictionary(id: string, direction: "up" | "down"): Promise<Library> {
-  return invoke<Library>("move_dictionary", { id, direction });
-}
-
-/**
- * Unlocks a Dictionary that needs a registration code. `code` may be empty when the
- * Dictionary carries its own. Rejects with a RegisterError when they do not unlock it.
- */
-export async function registerDictionary(path: string, email: string, code: string): Promise<Library> {
-  try {
-    return await invoke<Library>("register_dictionary", { path, email, code });
-  } catch (error) {
-    const typed = error as Partial<RegisterError> | null;
-    if (typed && typeof typed === "object" && typeof typed.kind === "string") throw typed as RegisterError;
-    throw { kind: "failed", detail: String(error) } satisfies RegisterError;
-  }
-}
-
-export function setAllowNetwork(dictionaryId: string, allow: boolean): Promise<void> {
-  return invoke<void>("set_allow_network", { dictionaryId, allow });
-}
-
-export function getAppearance(): Promise<Appearance> {
-  return invoke<Appearance>("appearance");
-}
-
-/** Saves the theme; the shell also gives it to the windows. */
-export function setTheme(theme: Theme): Promise<void> {
-  return invoke<void>("set_theme", { theme });
-}
-
-/** Saves the interface language (null: follow the system); the shell tells every window. */
-export function setLanguage(language: Language | null): Promise<void> {
-  return invoke<void>("set_language", { language });
-}
-
-/** The interface language changed, in this window or another. */
-export function onLanguageChanged(handler: (language: Language | null) => void): Promise<UnlistenFn> {
-  return listen<Language | null>("language", (event) => handler(event.payload));
-}
-
-export function setAsAuthored(dictionaryId: string, asAuthored: boolean): Promise<void> {
-  return invoke<void>("set_as_authored", { dictionaryId, asAuthored });
-}
-
-/** Shows every Dictionary as authored, or recoloured, in the dark theme, replacing choices for single ones. */
-export function setAllAsAuthored(asAuthored: boolean): Promise<void> {
-  return invoke<void>("set_all_as_authored", { asAuthored });
-}
-
-/** Resolves to the size as saved, within the shell's limits. */
-export function setTextSize(size: number): Promise<number> {
-  return invoke<number>("set_text_size", { size });
-}
-
-/** Zooms the window's page; resolves to the zoom as saved, within the shell's limits. */
-export function setZoom(percent: number): Promise<number> {
-  return invoke<number>("set_zoom", { percent });
-}
-
 /** A Headword saved in a Word Book. */
 export interface SavedWord {
   headword: string;
@@ -294,95 +187,212 @@ export interface WordBooks {
   current: number | null;
 }
 
-export type ExportFormat = "csv" | "tsv";
-
-export function getWordBooks(): Promise<WordBooks> {
-  return invoke<WordBooks>("word_books");
+/**
+ * What the shell keeps, as it was at one moment. Answers and events do not always arrive
+ * in order: of two, the one with the higher revision is the later.
+ */
+export interface Stamped<Kept> {
+  revision: number;
+  value: Kept;
 }
 
 /**
- * Saves the word to the chosen Word Book, or takes it out if it is there. `newBookName`
- * names the Word Book made for the very first word.
+ * Something the shell keeps for the reader: how to read it, how to change it (each change
+ * answers with it as it now is), and the event that says it changed.
  */
-export function toggleWord(headword: string, dictionaryId: string, dictionaryTitle: string, newBookName: string): Promise<WordBooks> {
-  return invoke<WordBooks>("toggle_word", { headword, dictionaryId, dictionaryTitle, newBookName });
+export interface Store<Kept, Change> {
+  /** The event's name, which also names the store. */
+  name: string;
+  load: () => Promise<Stamped<Kept>>;
+  change: (change: Change) => Promise<Stamped<Kept>>;
+  /** Whether another window may change it. */
+  shared: boolean;
 }
 
-export function createWordBook(name: string): Promise<WordBooks> {
-  return invoke<WordBooks>("create_word_book", { name });
+/** The event that says that all of it is read from another place now. */
+export const DATA_REPLACED = "data-replaced";
+
+/** The event that says that another window changed how a Dictionary's Entries show, or whether they may use the network. */
+export const ENTRIES_CHANGED = "entries-changed";
+
+/** Takes the last change to a store back. */
+export interface Undo {
+  kind: "undo";
 }
 
-export function renameWordBook(id: number, name: string): Promise<WordBooks> {
-  return invoke<WordBooks>("rename_word_book", { id, name });
-}
+export type LibraryChange =
+  | { kind: "enable"; ids: string[]; enabled: boolean }
+  /** Moves a Dictionary to just before another (null: to the end), in a Group's order or (null) the Library's. */
+  | { kind: "place"; group: string | null; id: string; before: string | null }
+  | { kind: "createGroup"; name: string }
+  | { kind: "renameGroup"; id: string; name: string }
+  | { kind: "deleteGroup"; id: string }
+  | { kind: "setInGroup"; group: string; ids: string[]; member: boolean }
+  | { kind: "setCurrentGroup"; group: string | null };
 
-export function deleteWordBook(id: number): Promise<WordBooks> {
-  return invoke<WordBooks>("delete_word_book", { id });
-}
+/** The shell also says how far indexing is with this store's event. */
+export const libraryStore: Store<Library, LibraryChange | Undo> = {
+  name: "library",
+  load: () => invoke("library"),
+  change: (change) => invoke("change_library", { change }),
+  shared: false,
+};
 
-/** Makes the Word Book the one new words go into. */
-export function chooseWordBook(id: number): Promise<WordBooks> {
-  return invoke<WordBooks>("choose_word_book", { id });
-}
+export type WordBooksChange =
+  /** Saves the word to the chosen Word Book, unless it is there; `newBookName` names the very first Word Book. */
+  | { kind: "save"; headword: string; dictionaryId: string; dictionaryTitle: string; newBookName: string }
+  | { kind: "create"; name: string }
+  | { kind: "rename"; id: number; name: string }
+  | { kind: "delete"; id: number }
+  /** Makes the Word Book the one new words go into. */
+  | { kind: "choose"; id: number }
+  | { kind: "remove"; id: number; headword: string }
+  | { kind: "setNote"; id: number; headword: string; note: string };
 
-export function removeSavedWord(id: number, headword: string): Promise<WordBooks> {
-  return invoke<WordBooks>("remove_saved_word", { id, headword });
-}
+export const wordBooksStore: Store<WordBooks, WordBooksChange | Undo> = {
+  name: "word-books",
+  load: () => invoke("word_books"),
+  change: (change) => invoke("change_word_books", { change }),
+  shared: true,
+};
 
-/** Sets a saved word's note; an empty note removes it. */
-export function setWordNote(id: number, headword: string, note: string): Promise<WordBooks> {
-  return invoke<WordBooks>("set_word_note", { id, headword, note });
-}
-
-/** Asks where to save with the system dialog and exports there; resolves to the file, or null when cancelled. */
-export function exportWordBook(id: number, format: ExportFormat): Promise<string | null> {
-  return invoke<string | null>("export_word_book", { id, format });
-}
+export type HistoryChange =
+  /** A committed Lookup (Enter, a click, a followed link). */
+  { kind: "record"; headword: string } | { kind: "forget"; headword: string } | { kind: "clear" };
 
 /** The headwords of committed Lookups, newest first. */
-export function getHistory(): Promise<string[]> {
-  return invoke<string[]>("history");
+export const historyStore: Store<string[], HistoryChange | Undo> = {
+  name: "history",
+  load: () => invoke("history"),
+  change: (change) => invoke("change_history", { change }),
+  shared: true,
+};
+
+/** How the page reads. Saving it also gives the windows their theme and zoom. */
+export const appearanceStore: Store<Appearance, AppearanceChange> = {
+  name: "appearance",
+  load: () => invoke("appearance"),
+  change: (change) => invoke("change_appearance", { change }),
+  shared: true,
+};
+
+/**
+ * Calls `hear` with what each `event` sent to this window carries; returns how to stop.
+ * What the events tell the changes of is loaded in `listening`, which runs once the
+ * listener stands: loaded any sooner, a change made in between would never be heard of.
+ */
+export function on<News>(event: string, hear: (news: News) => void, listening?: () => void): () => void {
+  let stopped = false;
+  // The window's own listener: the shell tells the other windows only (see tell_the_others).
+  const stop = getCurrentWebviewWindow().listen<News>(event, ({ payload }) => hear(payload));
+  const start = () => {
+    if (!stopped) listening?.();
+  };
+  void stop.then(start, start);
+  return () => {
+    stopped = true;
+    void quietly(
+      stop.then((stop) => stop()),
+      "there is nothing to stop",
+    );
+  };
 }
 
-/** Records a committed Lookup (Enter, a click, a followed link); resolves to History as it now is. */
-export function recordLookup(headword: string): Promise<string[]> {
-  return invoke<string[]>("record_lookup", { headword });
+/** The window's native chrome, as the shell built it (apps/desktop/src-tauri/src/window.rs). */
+export interface WindowChrome {
+  platform: "windows" | "macos" | "linux";
+  /** The system material behind the window (Mica, macOS vibrancy), if one took. */
+  material: "mica" | "vibrancy" | null;
 }
 
-export function clearHistory(): Promise<void> {
-  return invoke<void>("clear_history");
+export function windowChrome(): Promise<WindowChrome> {
+  return invoke("window_chrome");
 }
 
-export function createGroup(name: string): Promise<Library> {
-  return invoke<Library>("create_group", { name });
+export function lookUp(headword: string): Promise<Answers> {
+  return invoke("look_up", { headword });
 }
 
-export function renameGroup(id: string, name: string): Promise<Library> {
-  return invoke<Library>("rename_group", { id, name });
+export function suggest(query: string, limit: number): Promise<Suggestions> {
+  return invoke("suggest", { query, limit });
 }
 
-/** Deletes a Group; its Dictionaries stay in the Library. */
-export function deleteGroup(id: string): Promise<Library> {
-  return invoke<Library>("delete_group", { id });
-}
-
-/** Puts a Dictionary into a Group (at the end of its order) or takes it out. */
-export function setInGroup(group: string, dictionary: string, member: boolean): Promise<Library> {
-  return invoke<Library>("set_in_group", { group, dictionary, member });
-}
-
-export function moveInGroup(group: string, dictionary: string, direction: "up" | "down"): Promise<Library> {
-  return invoke<Library>("move_in_group", { group, dictionary, direction });
-}
-
-/** Makes `group` the Current Group; null makes Lookups run against the whole Library. */
-export function setCurrentGroup(group: string | null): Promise<Library> {
-  return invoke<Library>("set_current_group", { group });
+/**
+ * The headword column for `query` continued: up to `limit` more suggestions after
+ * `headword`. A pattern's column continues with its matches, any other through the index.
+ */
+export function suggestAfter(query: string, headword: string, limit: number): Promise<Suggestion[]> {
+  return invoke("suggest_after", { query, headword, limit });
 }
 
 /** Another Group that has `query` when the Current Group does not, or null. */
 export function elsewhere(query: string): Promise<Elsewhere | null> {
-  return invoke<Elsewhere | null>("elsewhere", { query });
+  return invoke("elsewhere", { query });
+}
+
+/** Asks the reader for a folder with the system dialog; null when they cancel. */
+export function chooseFolder(): Promise<string | null> {
+  return invoke("choose_folder");
+}
+
+export function addLibraryFolder(path: string): Promise<Stamped<Library>> {
+  return invoke("add_library_folder", { path });
+}
+
+export function removeLibraryFolder(path: string): Promise<Stamped<Library>> {
+  return invoke("remove_library_folder", { path });
+}
+
+export function rescanLibrary(): Promise<Stamped<Library>> {
+  return invoke("rescan_library");
+}
+
+/** Indexes the Dictionaries still waiting for their index. */
+export function indexLibrary(): Promise<void> {
+  return invoke("index_library");
+}
+
+/** Stops indexing; Dictionaries not yet indexed wait until indexing starts again. */
+export function cancelIndexing(): Promise<void> {
+  return invoke("cancel_indexing");
+}
+
+/** An error the shell sent as one of `kinds`; anything else counts as "failed". */
+function typed<E extends { kind: string }>(error: unknown, kinds: readonly E["kind"][]): E | { kind: "failed"; detail: string } {
+  const kind = typeof error === "object" && error !== null ? (error as Partial<E>).kind : undefined;
+  return kind !== undefined && kinds.includes(kind) ? (error as E) : { kind: "failed", detail: String(error) };
+}
+
+/**
+ * Unlocks a Dictionary that needs a registration code. `code` may be empty when the
+ * Dictionary carries its own. Rejects with a RegisterError when they do not unlock it.
+ */
+export function registerDictionary(path: string, email: string, code: string): Promise<Stamped<Library>> {
+  return invoke<Stamped<Library>>("register_dictionary", { path, email, code }).catch((error: unknown) => {
+    throw typed<RegisterError>(error, ["wrongCode", "codeNeeded", "failed"]);
+  });
+}
+
+export function setAllowNetwork(dictionaryId: string, allow: boolean): Promise<void> {
+  return invoke("set_allow_network", { dictionaryId, allow });
+}
+
+export function setAsAuthored(dictionaryId: string, asAuthored: boolean): Promise<void> {
+  return invoke("set_as_authored", { dictionaryId, asAuthored });
+}
+
+/** The kinds of file a Word Book can be exported to. */
+export const EXPORT_FORMATS = ["csv", "tsv"] as const;
+export type ExportFormat = (typeof EXPORT_FORMATS)[number];
+
+/** Asks where to save with the system dialog and exports there; resolves to the file, or null when cancelled. */
+export function exportWordBook(id: number, format: ExportFormat): Promise<string | null> {
+  return invoke("export_word_book", { id, format });
+}
+
+/** Files of the reader's found damaged at the start, by the names they were set aside under. */
+export function filesSetAside(): Promise<string[]> {
+  return invoke("set_aside");
 }
 
 /** Where the reader's data (History, Word Books, settings, indexes) is kept. */
@@ -398,41 +408,23 @@ export interface DataDirectory {
 export type DataDirectoryError = { kind: "holdsData"; detail: string } | { kind: "failed"; detail: string };
 
 export function getDataDirectory(): Promise<DataDirectory> {
-  return invoke<DataDirectory>("data_directory");
+  return invoke("data_directory");
 }
 
-/** Asks the reader for a folder with the system dialog; null when they cancel. */
-export function chooseDataFolder(): Promise<string | null> {
-  return invoke<string | null>("choose_data_folder");
+function inDataDirectory(command: string, path: string): Promise<DataDirectory> {
+  return invoke<DataDirectory>(command, { path }).catch((error: unknown) => {
+    throw typed<DataDirectoryError>(error, ["holdsData", "failed"]);
+  });
 }
 
 /** Moves the reader's data into `path` and uses it from then on. Rejects with a DataDirectoryError. */
-export async function moveDataDirectory(path: string): Promise<DataDirectory> {
-  try {
-    return await invoke<DataDirectory>("move_data_directory", { path });
-  } catch (error) {
-    throw dataDirectoryError(error);
-  }
+export function moveDataDirectory(path: string): Promise<DataDirectory> {
+  return inDataDirectory("move_data_directory", path);
 }
 
 /** Uses the data already in `path` (or starts afresh there) from then on. Rejects with a DataDirectoryError. */
-export async function switchDataDirectory(path: string): Promise<DataDirectory> {
-  try {
-    return await invoke<DataDirectory>("use_data_directory", { path });
-  } catch (error) {
-    throw dataDirectoryError(error);
-  }
-}
-
-function dataDirectoryError(error: unknown): DataDirectoryError {
-  const typed = error as Partial<DataDirectoryError> | null;
-  if (typed && typeof typed === "object" && (typed.kind === "holdsData" || typed.kind === "failed")) return typed as DataDirectoryError;
-  return { kind: "failed", detail: String(error) };
-}
-
-/** Calls `handler` with the Word Books whenever a window saves a word or takes one out. */
-export function onWordBooksChanged(handler: (books: WordBooks) => void): Promise<UnlistenFn> {
-  return listen<WordBooks>("word-books", (event) => handler(event.payload));
+export function switchDataDirectory(path: string): Promise<DataDirectory> {
+  return inDataDirectory("use_data_directory", path);
 }
 
 // The Mini Window (apps/desktop/src-tauri/src/mini/mod.rs).
@@ -443,29 +435,25 @@ export interface Summons {
   serial: number;
 }
 
+/** The event each summons of the Mini Window arrives with. */
+export const SUMMONED = "mini-summoned";
+
+/** The event that hands the main window a headword from the Mini Window. */
+export const OPEN_IN_MAIN = "open-in-main";
+
 /** The latest summons, for a Mini Window that loaded after it was sent. */
 export function miniSummons(): Promise<Summons | null> {
-  return invoke<Summons | null>("mini_summons");
-}
-
-/** Calls `handler` each time the Mini Window is summoned (by the shortcut or clipboard watching). */
-export function onSummoned(handler: (summons: Summons) => void): Promise<UnlistenFn> {
-  return listen<Summons>("mini-summoned", (event) => handler(event.payload));
+  return invoke("mini_summons");
 }
 
 /** Closes the Mini Window and gives focus back to where the reader was. */
 export function closeMini(): Promise<void> {
-  return invoke<void>("close_mini");
+  return invoke("close_mini");
 }
 
 /** Closes the Mini Window and looks `headword` up in the main window, brought forward. */
 export function openInMain(headword: string): Promise<void> {
-  return invoke<void>("open_in_main", { headword });
-}
-
-/** Calls `handler` in the main window with a headword the Mini Window hands over. */
-export function onOpenInMain(handler: (headword: string) => void): Promise<UnlistenFn> {
-  return listen<string>("open-in-main", (event) => handler(event.payload));
+  return invoke("open_in_main", { headword });
 }
 
 export type ShortcutRole = "lookUpSelection" | "showMainWindow";
@@ -483,14 +471,19 @@ export interface MiniSettings {
 }
 
 export function getMiniSettings(): Promise<MiniSettings> {
-  return invoke<MiniSettings>("mini_settings");
+  return invoke("mini_settings");
 }
 
 /** Changes a global shortcut; null turns it off. Rejects with the reason when it is refused. */
 export function setShortcut(role: ShortcutRole, accelerator: string | null): Promise<MiniSettings> {
-  return invoke<MiniSettings>("set_shortcut", { role, accelerator });
+  return invoke("set_shortcut", { role, accelerator });
 }
 
 export function setWatchClipboard(on: boolean): Promise<MiniSettings> {
-  return invoke<MiniSettings>("set_watch_clipboard", { on });
+  return invoke("set_watch_clipboard", { on });
+}
+
+/** Ends OpenDict, the Mini Window and its shortcuts included. */
+export function quit(): Promise<void> {
+  return invoke("quit");
 }

@@ -16,7 +16,7 @@ mod unix;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -25,6 +25,7 @@ use serde::Serialize;
 use tauri::{App, AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+use crate::ipc::DataDirectoryView;
 use crate::window::MAIN;
 use placement::Area;
 use settings::{MiniSettings, Role, SettingsView};
@@ -60,10 +61,10 @@ pub struct MiniSettingsView {
 
 /// The Mini Window's state, managed by the app.
 pub struct Mini {
-    settings: Mutex<MiniSettings>,
-    problem: Mutex<Option<String>>,
-    /// Shortcuts the system refused (another application registered them first).
-    unavailable: Mutex<Vec<Role>>,
+    kept: Mutex<Kept>,
+    /// Held while the settings change and the system follows, one change after another.
+    /// Not `kept` itself: registering a shortcut waits for the main thread, which reads it.
+    changing: Mutex<()>,
     last: Mutex<Option<Summons>>,
     serial: AtomicU64,
     /// Where the reader was when the Mini Window was summoned.
@@ -74,6 +75,20 @@ pub struct Mini {
     restored: AtomicU64,
 }
 
+struct Kept {
+    settings: MiniSettings,
+    /// Shortcuts the system refused (another application registered them first).
+    unavailable: Vec<Role>,
+}
+
+impl Kept {
+    /// The shortcut for `role` that brings OpenDict up when pressed, if one does.
+    fn working(&self, role: Role) -> Option<Shortcut> {
+        let shortcut = self.settings.shortcut(role);
+        shortcut.filter(|_| !self.unavailable.contains(&role))
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -81,15 +96,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Mini {
-    pub fn load(data_dir: &Path) -> Mini {
-        let (settings, problem) = MiniSettings::load(&data_dir.join(settings::FILE_NAME));
-        if let Some(problem) = &problem {
-            eprintln!("OpenDict: {problem}");
-        }
+    pub fn load(data: &DataDirectoryView) -> Mini {
         Mini {
-            settings: Mutex::new(settings),
-            problem: Mutex::new(problem),
-            unavailable: Mutex::new(Vec::new()),
+            kept: Mutex::new(Kept {
+                settings: MiniSettings::load(settings_file(data)),
+                unavailable: Vec::new(),
+            }),
+            changing: Mutex::new(()),
             last: Mutex::new(None),
             serial: AtomicU64::new(0),
             focus: Mutex::new(None),
@@ -99,14 +112,27 @@ impl Mini {
     }
 
     pub fn view(&self) -> MiniSettingsView {
+        let kept = lock(&self.kept);
         MiniSettingsView {
-            settings: lock(&self.settings).view(),
-            unavailable: lock(&self.unavailable)
+            settings: kept.settings.view(),
+            unavailable: kept
+                .unavailable
                 .iter()
                 .map(|role| role_name(*role))
                 .collect(),
-            problem: lock(&self.problem).clone(),
+            problem: kept.settings.problem().map(str::to_owned),
         }
+    }
+
+    /// Where the settings file went when it was found damaged.
+    pub fn set_aside(&self) -> Option<PathBuf> {
+        lock(&self.kept).settings.set_aside().map(Path::to_owned)
+    }
+
+    /// Whether the reader can bring OpenDict up while its main window is closed.
+    fn within_reach(&self) -> bool {
+        let kept = lock(&self.kept);
+        kept.settings.watch_clipboard() || ROLES.iter().any(|role| kept.working(*role).is_some())
     }
 
     /// The latest summons, for a Mini Window that loads after it was sent.
@@ -114,6 +140,16 @@ impl Mini {
         lock(&self.last).clone()
     }
 }
+
+/// Where the settings are kept in the data directory, or why they cannot be.
+fn settings_file(data: &DataDirectoryView) -> Result<PathBuf, String> {
+    match &data.problem {
+        Some(problem) => Err(problem.clone()),
+        None => Ok(data.path.join(settings::FILE_NAME)),
+    }
+}
+
+const ROLES: [Role; 2] = [Role::LookUpSelection, Role::ShowMainWindow];
 
 fn role_name(role: Role) -> &'static str {
     match role {
@@ -132,15 +168,20 @@ pub fn shortcut_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
             let Some(mini) = app.try_state::<Mini>() else {
                 return;
             };
-            let settings = lock(&mini.settings);
-            if settings.shortcut(Role::LookUpSelection) == Some(*shortcut) {
-                drop(settings);
-                let app = app.clone();
-                // Copying waits for the application in front; the event loop must not.
-                std::thread::spawn(move || summon_selection(&app));
-            } else if settings.shortcut(Role::ShowMainWindow) == Some(*shortcut) {
-                drop(settings);
-                show_main(app);
+            let pressed = {
+                let kept = lock(&mini.kept);
+                ROLES
+                    .into_iter()
+                    .find(|role| kept.settings.shortcut(*role) == Some(*shortcut))
+            };
+            match pressed {
+                Some(Role::LookUpSelection) => {
+                    let app = app.clone();
+                    // Copying waits for the application in front; the event loop must not.
+                    std::thread::spawn(move || summon_selection(&app));
+                }
+                Some(Role::ShowMainWindow) => show_main(app),
+                None => {}
             }
         })
         .build()
@@ -148,8 +189,8 @@ pub fn shortcut_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
 
 /// Builds the (hidden) Mini Window from its configuration, registers the shortcuts and
 /// starts clipboard watching.
-pub fn set_up(app: &App, data_dir: &Path) -> tauri::Result<()> {
-    app.manage(Mini::load(data_dir));
+pub fn set_up(app: &App, data: &DataDirectoryView) -> tauri::Result<()> {
+    app.manage(Mini::load(data));
     let config = app
         .config()
         .app
@@ -168,80 +209,111 @@ pub fn set_up(app: &App, data_dir: &Path) -> tauri::Result<()> {
         }
     });
     let handle = app.handle().clone();
-    for role in [Role::LookUpSelection, Role::ShowMainWindow] {
-        register(&handle, role, None);
-    }
+    register(&handle, [None, None]);
     watch_clipboard(handle);
     Ok(())
 }
 
-/// Registers the shortcut for `role` in place of `previous`; records it as unavailable
-/// if the system refuses it.
-fn register<R: Runtime>(app: &AppHandle<R>, role: Role, previous: Option<Shortcut>) {
+/// Registers the shortcuts the settings ask for in place of `before` (one for each of
+/// [`ROLES`]); records those the system refuses as unavailable.
+fn register<R: Runtime>(app: &AppHandle<R>, before: [Option<Shortcut>; 2]) {
     let mini = app.state::<Mini>();
     let shortcuts = app.global_shortcut();
-    if let Some(previous) = previous
-        && shortcuts.is_registered(previous)
-    {
-        let _ = shortcuts.unregister(previous);
+    let wanted = ROLES.map(|role| lock(&mini.kept).settings.shortcut(role));
+    let refused = ROLES.map(|role| lock(&mini.kept).unavailable.contains(&role));
+    let (gone, changed) = handover(before, wanted, refused);
+    // All the old ones go first: the two may have changed places.
+    for old in gone {
+        if shortcuts.is_registered(old) {
+            let _ = shortcuts.unregister(old);
+        }
     }
-    let mut unavailable = lock(&mini.unavailable);
-    unavailable.retain(|r| *r != role);
-    let Some(shortcut) = lock(&mini.settings).shortcut(role) else {
-        return;
-    };
-    if let Err(error) = shortcuts.register(shortcut) {
-        eprintln!(
-            "OpenDict: the shortcut {} is not available ({error})",
-            settings::accelerator(shortcut)
-        );
-        unavailable.push(role);
+    for at in changed {
+        let taken = wanted[at].is_some_and(|shortcut| shortcuts.register(shortcut).is_err());
+        let unavailable = &mut lock(&mini.kept).unavailable;
+        unavailable.retain(|role| *role != ROLES[at]);
+        if taken {
+            unavailable.push(ROLES[at]);
+        }
     }
 }
 
-/// Reads the settings again from the data directory, now at `data_dir` (after it moved, or
-/// the reader switched to other data), and registers its shortcuts in place of the old.
-pub fn reload<R: Runtime>(app: &AppHandle<R>, data_dir: &Path) {
+/// The shortcuts to let go of and the roles (by their place in [`ROLES`]) to register, for
+/// the system to follow from `before` to `wanted`, where it had `refused` some before.
+fn handover(
+    before: [Option<Shortcut>; 2],
+    wanted: [Option<Shortcut>; 2],
+    refused: [bool; 2],
+) -> (Vec<Shortcut>, Vec<usize>) {
+    let (changed, same): (Vec<usize>, Vec<usize>) =
+        (0..ROLES.len()).partition(|&at| wanted[at] != before[at] || refused[at]);
+    // A file edited by hand may give both roles one shortcut, which only the first one has:
+    // giving the second another must not take it from the first.
+    let gone = changed
+        .iter()
+        .filter_map(|&at| before[at])
+        .filter(|&old| !same.iter().any(|&at| wanted[at] == Some(old)))
+        .collect();
+    (gone, changed)
+}
+
+/// Makes `change` to the settings and has the system follow.
+fn change_settings<R: Runtime>(
+    app: &AppHandle<R>,
+    change: impl FnOnce(&mut MiniSettings) -> Result<(), String>,
+) -> Result<MiniSettingsView, String> {
     let mini = app.state::<Mini>();
-    let (settings, problem) = MiniSettings::load(&data_dir.join(settings::FILE_NAME));
-    let previous = {
-        let mut current = lock(&mini.settings);
-        let previous =
-            [Role::LookUpSelection, Role::ShowMainWindow].map(|role| current.shortcut(role));
-        *current = settings;
-        previous
-    };
-    *lock(&mini.problem) = problem;
-    for (role, previous) in [Role::LookUpSelection, Role::ShowMainWindow]
-        .into_iter()
-        .zip(previous)
-    {
-        register(app, role, previous);
-    }
+    let _one_at_a_time = lock(&mini.changing);
+    follow(app, change)
 }
 
-/// Changes a shortcut (`None` turns it off) and registers it in place of the old one.
+/// [`change_settings`], for one who holds `changing` already.
+fn follow<R: Runtime>(
+    app: &AppHandle<R>,
+    change: impl FnOnce(&mut MiniSettings) -> Result<(), String>,
+) -> Result<MiniSettingsView, String> {
+    let mini = app.state::<Mini>();
+    let (before, changed) = {
+        let settings = &mut lock(&mini.kept).settings;
+        let before = ROLES.map(|role| settings.shortcut(role));
+        (before, change(settings))
+    };
+    // Even when the change was refused: the file may have been read at last.
+    register(app, before);
+    changed.map(|()| mini.view())
+}
+
+/// Has `replace` put another data directory in place, then reads the settings from there.
+/// No setting changes meanwhile, or the change could be left behind in the old one.
+pub fn through<R: Runtime, E>(
+    app: &AppHandle<R>,
+    replace: impl FnOnce() -> Result<DataDirectoryView, E>,
+) -> Result<DataDirectoryView, E> {
+    let mini = app.state::<Mini>();
+    let _no_change = lock(&mini.changing);
+    let data = replace()?;
+    // A file that cannot be read is said in the settings themselves.
+    let _ = follow(app, |settings| {
+        *settings = MiniSettings::load(settings_file(&data));
+        Ok(())
+    });
+    Ok(data)
+}
+
+/// Changes a shortcut; `None` turns it off.
 pub fn set_shortcut<R: Runtime>(
     app: &AppHandle<R>,
     role: Role,
     accelerator: Option<&str>,
 ) -> Result<MiniSettingsView, String> {
-    let mini = app.state::<Mini>();
-    let previous = lock(&mini.settings).shortcut(role);
-    lock(&mini.settings).set_shortcut(role, accelerator)?;
-    *lock(&mini.problem) = None;
-    register(app, role, previous);
-    Ok(mini.view())
+    change_settings(app, |settings| settings.set_shortcut(role, accelerator))
 }
 
 pub fn set_watch_clipboard<R: Runtime>(
     app: &AppHandle<R>,
     on: bool,
 ) -> Result<MiniSettingsView, String> {
-    let mini = app.state::<Mini>();
-    lock(&mini.settings).set_watch_clipboard(on)?;
-    *lock(&mini.problem) = None;
-    Ok(mini.view())
+    change_settings(app, |settings| settings.set_watch_clipboard(on))
 }
 
 /// The shortcut was pressed: copy the selection in the application in front and look it
@@ -374,12 +446,51 @@ pub fn open_in_main<R: Runtime>(app: &AppHandle<R>, headword: &str) {
     let _ = app.emit_to(MAIN, OPEN_EVENT, headword);
 }
 
-fn show_main<R: Runtime>(app: &AppHandle<R>) {
+/// Brings the main window forward.
+pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(main) = app.get_webview_window(MAIN) {
         let _ = main.unminimize();
         let _ = main.show();
         let _ = main.set_focus();
     }
+}
+
+/// Has closing the main window put it away while the reader can still summon OpenDict: the
+/// Mini Window goes on answering, and the shortcut, "Open in main window" or starting
+/// OpenDict again bring the main window back as it was. With nothing left to summon it by,
+/// OpenDict quits.
+pub fn keep_main(app: &App) {
+    let Some(main) = app.get_webview_window(MAIN) else {
+        return;
+    };
+    let window = main.clone();
+    main.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if window.state::<Mini>().within_reach() {
+                let _ = window.hide();
+            } else {
+                quit(window.app_handle());
+            }
+        }
+    });
+}
+
+/// How long the interface has, when OpenDict ends, to keep what the reader was writing.
+const LAST_WORDS: Duration = Duration::from_millis(300);
+
+/// Ends OpenDict. A note the reader is still writing is kept when its field loses the
+/// focus, so the windows go first and the process a moment later.
+pub fn quit<R: Runtime>(app: &AppHandle<R>) {
+    for window in app.webview_windows().values() {
+        let _ = window.eval("document.activeElement?.blur()");
+        let _ = window.hide();
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(LAST_WORDS);
+        app.exit(0);
+    });
 }
 
 /// How often the clipboard is checked while clipboard watching is on.
@@ -396,7 +507,7 @@ fn watch_clipboard<R: Runtime>(app: AppHandle<R>) {
         loop {
             std::thread::sleep(WATCH_INTERVAL);
             let mini = app.state::<Mini>();
-            if !lock(&mini.settings).watch_clipboard() {
+            if !lock(&mini.kept).settings.watch_clipboard() {
                 seen = None;
                 continue;
             }
@@ -506,4 +617,36 @@ fn clipboard_count() -> u64 {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn clipboard_text() -> Option<String> {
     unix::clipboard_text()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    /// OpenDict is closed to the Mini Window only while one of its shortcuts works, so one
+    /// that works must not be let go of for the sake of the other.
+    #[test]
+    fn a_shortcut_that_one_role_keeps_is_not_let_go_of_for_the_other() {
+        let [d, o] = ["Control+Alt+KeyD", "Control+Alt+KeyO"]
+            .map(|text| Some(Shortcut::from_str(text).unwrap()));
+        let no = [false, false];
+        // Nothing to do, one changed, one turned off, the two swapped.
+        assert_eq!(handover([d, o], [d, o], no), (vec![], vec![]));
+        assert_eq!(handover([d, None], [d, o], no), (vec![], vec![1]));
+        assert_eq!(handover([d, o], [d, None], no), (vec![o.unwrap()], vec![1]));
+        let both = vec![d.unwrap(), o.unwrap()];
+        assert_eq!(handover([d, o], [o, d], no), (both, vec![0, 1]));
+        // One the system refused is tried again.
+        assert_eq!(
+            handover([d, o], [d, o], [false, true]),
+            (vec![o.unwrap()], vec![1])
+        );
+        // Both roles had the same in the file, and only the first one got it.
+        assert_eq!(
+            handover([d, d], [d, o], [false, true]),
+            (vec![], vec![1]),
+            "the first one still has it"
+        );
+    }
 }

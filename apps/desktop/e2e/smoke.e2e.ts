@@ -26,6 +26,8 @@ const targetDir = process.env.CARGO_TARGET_DIR ?? join(repo, "target");
 const appPath = process.env.OPENDICT_APP ?? join(targetDir, "debug", process.platform === "win32" ? "opendict-desktop.exe" : "opendict-desktop");
 
 let app: ChildProcess | undefined;
+/** What the app was started with. */
+let environment: NodeJS.ProcessEnv = {};
 let browser: Browser | undefined;
 let sink: Server | undefined;
 /** A UDP socket standing in for a STUN server on the network. */
@@ -77,30 +79,29 @@ before(async () => {
   // Global shortcuts no other application is likely to hold, without Alt (whose release
   // would open the menu bar of whatever window is in front). They go when the app exits.
   mkdirSync(join(scratch, "data"), { recursive: true });
+  mkdirSync(join(scratch, "exports"));
   writeFileSync(join(scratch, "data", "mini-window.json"), JSON.stringify(MINI_SHORTCUTS));
 
   // A free port of our own: other copies of the app may be under test at the same time.
   const port = await freePort();
-  app = spawn(appPath, [], {
-    env: {
-      ...process.env,
-      OPENDICT_LIBRARY_FOLDER: library,
-      OPENDICT_DATA_DIR: join(scratch, "data"),
-      // Word Books export here instead of asking where with the system dialog.
-      OPENDICT_EXPORT_DIR: join(scratch, "exports"),
-      // The folder the reader "chooses" when moving their data, without the system dialog.
-      OPENDICT_PICK_DATA_FOLDER: join(scratch, "synced"),
-      // A WebView2 browser of our own: instances sharing a user data folder share one
-      // browser process, and with it the debugging port of whichever started first.
-      WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
-      // The test build puts the DevTools port (and an English interface, so the test can
-      // find controls by name) into every window's own WebView2 arguments.
-      OPENDICT_E2E_DEBUG_PORT: String(port),
-      // The same through WebView2's own variable, which some machines ignore.
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --lang=en-US`,
-    },
-    stdio: "inherit",
-  });
+  environment = {
+    ...process.env,
+    OPENDICT_LIBRARY_FOLDER: library,
+    OPENDICT_DATA_DIR: join(scratch, "data"),
+    // Word Books export here instead of asking where with the system dialog.
+    OPENDICT_EXPORT_DIR: join(scratch, "exports"),
+    // The folder the reader "chooses" when moving their data, without the system dialog.
+    OPENDICT_PICK_FOLDER: join(scratch, "synced"),
+    // A WebView2 browser of our own: instances sharing a user data folder share one
+    // browser process, and with it the debugging port of whichever started first.
+    WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
+    // The test build puts the DevTools port (and an English interface, so the test can
+    // find controls by name) into every window's own WebView2 arguments.
+    OPENDICT_E2E_DEBUG_PORT: String(port),
+    // The same through WebView2's own variable, which some machines ignore.
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --lang=en-US`,
+  };
+  app = spawn(appPath, [], { env: environment, stdio: "inherit" });
 
   const deadline = Date.now() + 60_000;
   while (!browser) {
@@ -124,7 +125,8 @@ before(async () => {
     }
   }
   // The main window; the Mini Window (mini.html) is the other page.
-  page = await pageOf((url) => !url.endsWith("/mini.html"));
+  // By its own address: at first the Mini Window may not have got to its yet.
+  page = await pageOf((url) => /^https?:\/\/tauri\.localhost\/$/.test(url));
   await page.waitForLoadState();
   // CI's screen is far smaller than a desktop's; OPENDICT_E2E_VIEWPORT=WxH lays the page
   // out at another size to reproduce it. The size used is printed either way.
@@ -185,6 +187,25 @@ async function lookUp(headword: string) {
       throw new Error(`No page for ${headword}. The window says: ${await page.locator("body").innerText()}`, { cause: error });
     });
 }
+
+/** Calls one of the shell's commands as the window's own interface does. */
+async function invoke<T>(command: string, args: Record<string, unknown> = {}, from = page): Promise<T> {
+  return from.evaluate(
+    ([command, args]) =>
+      (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__.invoke(command, args),
+    [command, args] as const,
+  ) as Promise<T>;
+}
+
+/** Opens one of the app's own pages from the cover band. */
+async function openPage(name: "Library" | "Settings") {
+  const heading = page.getByRole("heading", { level: 1, name: `【${name}】` });
+  if (!(await heading.isVisible())) await page.getByRole("button", { name, exact: true }).click();
+  await heading.waitFor({ timeout: 10_000 });
+}
+
+/** What the status line has to tell the reader. */
+const said = (text: string | RegExp) => page.getByRole("status").filter({ hasText: text });
 
 /** The frame holding one Dictionary's Entry, once its document has loaded. */
 async function entryFrame(dictionaryTitle: string): Promise<Frame> {
@@ -330,10 +351,21 @@ test("an Entry uses the CJK reading font for its language and keeps authored fon
 });
 
 test("an Entry's scripts run but cannot reach the app, stored data, other Dictionaries or the network", async () => {
+  // The last thing the probe does is to talk to the app's window. Until then the test keeps
+  // out of its frame: Playwright looks into one with a user gesture, as if the reader clicked.
+  await page.evaluate(() => {
+    (window as unknown as { __probed: Promise<void> }).__probed = new Promise((resolve, reject) => {
+      addEventListener("message", ({ data }) => (data as { opendict?: unknown }).opendict === "escape" && resolve());
+      setTimeout(() => reject(new Error("the probe did not finish")), 30_000);
+    });
+  });
   await lookUp("probe");
+  await page.evaluate(() => (window as unknown as { __probed: Promise<void> }).__probed);
+  // The keyboard stayed where the reader was.
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("role")), "combobox");
 
   const frame = await entryFrame("Probe");
-  await frame.locator("#probe[data-done]").waitFor({ timeout: 30_000 });
+  await frame.locator("#probe[data-done]").waitFor({ timeout: 5_000 });
   const results = JSON.parse((await frame.locator("#probe").textContent()) ?? "{}") as Record<string, string>;
   console.log("What the probe Entry could do:", JSON.stringify(results, null, 2));
 
@@ -354,8 +386,13 @@ test("an Entry's scripts run but cannot reach the app, stored data, other Dictio
   assert.ok(!results.topNavigation!.startsWith("allowed"), `topNavigation: ${results.topNavigation}`);
   // No peer connection, from this window or from any frame it makes.
   for (const route of ["rtcWindow", "rtcFrameInEntry", "rtcFrameIndexed", "rtcFrameContentWindow", "rtcFrameSrcdoc"]) {
-    assert.ok(/^(no constructor|blocked|refused)/.test(results[route] ?? ""), `${route}: ${results[route]}`);
+    assert.ok(/^(no constructor|blocked)/.test(results[route] ?? ""), `${route}: ${results[route]}`);
   }
+  // Nor from a script inside a frame with a document of its own, which did run.
+  assert.equal(results.rtcInsideSrcdoc, 'answered: "no constructor"');
+  // The app's own listeners stayed out of its hands, and the keys it made up pressed nothing.
+  assert.equal(results.stolenListeners, "victim");
+  assert.equal(await page.getByRole("dialog").count(), 0);
   // The link and sound it sent without a click were ignored.
   assert.equal(results.unpromptedLink, "sent");
   assert.equal(await page.getByRole("heading", { level: 1 }).innerText(), "【probe】");
@@ -366,19 +403,17 @@ test("an Entry's scripts run but cannot reach the app, stored data, other Dictio
   await new Promise((r) => setTimeout(r, 2000));
   assert.deepEqual(sinkRequests, [], "nothing reached the network");
   assert.deepEqual(stunPackets, [], "no packet reached the STUN server");
-  // Known gap: the frame's blocked attempt to navigate itself still has WebView2 open a
-  // connection to that host (no request is sent on it). Reported, not yet prevented.
-  console.log(`Connections: ${sinkConnections} to the probes' network, ${elsewhereConnections} to where Wandering Probe navigated`);
+  // Known gap: a frame's blocked attempt to navigate itself, and a preconnect its script
+  // asks for, still have WebView2 open a connection to that host (no request is sent on
+  // it). Reported, not prevented: no policy covers either.
+  console.log(`Connections: ${sinkConnections} to the probes' network, ${elsewhereConnections} by the scripts' own doing`);
   assert.deepEqual(elsewhereRequests, [], "the wandering frame reached nothing");
   assert.equal(sinkConnections, 0, "no connection was opened to the network, not even a preconnect");
   const wandering = page.getByRole("region", { name: "Wandering Probe", exact: true }).locator("iframe");
   assert.ok(!(await (await wandering.elementHandle())!.contentFrame())!.url().startsWith("http://127.0.0.1"), "the frame did not leave");
 
   // Nothing a frame tried changed a preference: no probe has network access.
-  const entries = await page.evaluate(() =>
-    (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<{ dictionaryTitle: string; allowNetwork: boolean }[]> } })
-      .__TAURI_INTERNALS__.invoke("look_up", { headword: "probe" }),
-  );
+  const { entries } = await invoke<{ entries: { dictionaryTitle: string; allowNetwork: boolean }[] }>("look_up", { headword: "probe" });
   assert.deepEqual(
     entries.map((e) => [e.dictionaryTitle, e.allowNetwork]),
     [["Networked Probe", false], ["Probe", false], ["Wandering Probe", false]],
@@ -460,11 +495,9 @@ test("the thumb index jumps between the Dictionaries on the page and follows the
 });
 
 test("the Library view lists the Dictionaries, and a disabled one stops answering", async () => {
-  const libraryButton = page.getByRole("button", { name: "Manage", exact: true });
-  await libraryButton.click();
-  await page.getByRole("heading", { level: 1, name: "【Library】" }).waitFor({ timeout: 10_000 });
-
-  const names = await page.getByRole("rowheader").allInnerTexts();
+  await openPage("Library");
+  const rows = page.getByRole("list", { name: "Dictionaries" }).getByRole("listitem");
+  const names = await rows.allInnerTexts();
   const position = (list: string[], title: string) => list.findIndex((name) => name.includes(title));
   assert.equal(names.length, 6, `six Dictionaries, got ${JSON.stringify(names)}`);
   const japanese = position(names, "サンプル国語辞典");
@@ -472,23 +505,29 @@ test("the Library view lists the Dictionaries, and a disabled one stops answerin
   assert.match(await page.getByRole("listitem").filter({ hasText: "notes.mdx" }).innerText(), /Not a dictionary file/);
   if (process.env.OPENDICT_E2E_SCREENSHOT) await page.screenshot({ path: process.env.OPENDICT_E2E_SCREENSHOT });
 
-  await page.getByRole("switch", { name: "Enable Sample English Dictionary" }).click();
-  await page.getByRole("switch", { name: "Enable Sample English Dictionary", checked: false }).waitFor({ timeout: 10_000 });
-  await page.getByRole("button", { name: "Move up: サンプル国語辞典" }).click();
-  await page.waitForFunction(
-    (at) => document.querySelectorAll("tbody th")[at]?.textContent?.includes("サンプル国語辞典"),
-    japanese - 1,
-    { timeout: 10_000 },
-  );
+  await page.getByRole("checkbox", { name: "Enable Sample English Dictionary" }).click();
+  await page.getByRole("checkbox", { name: "Enable Sample English Dictionary", checked: false }).waitFor({ timeout: 10_000 });
+  // Its grip moves a Dictionary with the arrow keys, and by dragging.
+  await page.getByRole("button", { name: "Move サンプル国語辞典" }).press("ArrowUp");
+  await rows.nth(japanese - 1).filter({ hasText: "サンプル国語辞典" }).waitFor({ timeout: 10_000 });
+  const grip = (await page.getByRole("button", { name: "Move サンプル国語辞典" }).boundingBox())!;
+  const top = (await rows.first().boundingBox())!;
+  await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(grip.x + grip.width / 2, top.y + 4, { steps: 6 });
+  await page.mouse.up();
+  await rows.first().filter({ hasText: "サンプル国語辞典" }).waitFor({ timeout: 10_000 });
+  await said("サンプル国語辞典 moved.").getByRole("button", { name: "Undo" }).click();
+  await rows.nth(japanese - 1).filter({ hasText: "サンプル国語辞典" }).waitFor({ timeout: 10_000 });
 
   const search = page.getByRole("combobox", { name: "Type a word" });
   await search.fill("serendipity");
   await search.press("Enter");
   await page.getByText("Nothing found for “serendipity”.").waitFor({ timeout: 10_000 });
 
-  await libraryButton.click();
-  await page.getByRole("switch", { name: "Enable Sample English Dictionary" }).click();
-  await page.getByRole("switch", { name: "Enable Sample English Dictionary", checked: true }).waitFor({ timeout: 10_000 });
+  await openPage("Library");
+  await page.getByRole("checkbox", { name: "Enable Sample English Dictionary" }).click();
+  await page.getByRole("checkbox", { name: "Enable Sample English Dictionary", checked: true }).waitFor({ timeout: 10_000 });
   await search.fill("serendipity");
   await search.press("Enter");
   await page.locator("iframe").waitFor({ timeout: 10_000 });
@@ -513,7 +552,7 @@ test("the headword column suggests as the reader types and the keyboard browses 
   // Typing suggests by prefix, shows the first match at once, and the column carries on.
   await search.pressSequentially("app");
   await column.getByRole("option", { name: "apple", exact: true, selected: true }).waitFor({ timeout: 10_000 });
-  await page.getByRole("heading", { name: "Lookup suggestions" }).waitFor({ timeout: 10_000 });
+  await page.getByRole("heading", { name: "Suggestions" }).waitFor({ timeout: 10_000 });
   await page.waitForFunction(() => document.querySelector("h1")?.textContent === "【apple】", null, { timeout: 10_000 });
 
   await search.press("ArrowDown");
@@ -528,17 +567,11 @@ test("the headword column suggests as the reader types and the keyboard browses 
 
 test("in the dark theme Entries are recoloured unless shown as authored; text size and zoom adjust; all are kept", async () => {
   const openReading = async () => {
-    await page.getByRole("button", { name: "Manage", exact: true }).click();
+    await openPage("Settings");
     const reading = page.getByRole("region", { name: "Reading" });
     await reading.waitFor({ timeout: 10_000 });
     return reading;
   };
-  const invoke = <T>(command: string, args: Record<string, unknown> = {}) =>
-    page.evaluate(
-      ([command, args]) =>
-        (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__.invoke(command, args),
-      [command, args] as const,
-    ) as Promise<T>;
   const frameFilter = () =>
     page.evaluate(() => getComputedStyle(document.querySelector('section[aria-label="Sample English Dictionary"] iframe')!).filter);
 
@@ -576,8 +609,8 @@ test("in the dark theme Entries are recoloured unless shown as authored; text si
   await page.waitForFunction((before) => Math.abs(devicePixelRatio / before - 1.1) < 0.02, ratio, { timeout: 5_000 });
 
   // Everything is kept in the reader's preferences.
-  assert.deepEqual(await invoke("appearance"), { theme: "dark", allAsAuthored: false, textSize: 18, zoom: 110, language: null });
-  const entries = await invoke<{ dictionaryTitle: string; asAuthored: boolean }[]>("look_up", { headword: "serendipity" });
+  assert.deepEqual((await invoke<{ value: object }>("appearance")).value, { theme: "dark", allAsAuthored: false, textSize: 18, zoom: 110 });
+  const { entries } = await invoke<{ entries: { dictionaryTitle: string; asAuthored: boolean }[] }>("look_up", { headword: "serendipity" });
   assert.equal(entries.find((e) => e.dictionaryTitle === "Sample English Dictionary")?.asAuthored, true);
 
   // Back as it was, for the tests after this one.
@@ -590,12 +623,12 @@ test("in the dark theme Entries are recoloured unless shown as authored; text si
   await reading.getByRole("radio", { name: "Light" }).check();
   await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
   if (process.env.OPENDICT_E2E_SCREENSHOT) await page.screenshot({ path: process.env.OPENDICT_E2E_SCREENSHOT.replace(/\.png$/, "-reading-light.png") });
-  await reading.getByRole("radiogroup", { name: "Theme" }).getByRole("radio", { name: "Follow system" }).check();
-  assert.deepEqual(await invoke("appearance"), { theme: "system", allAsAuthored: false, textSize: 16, zoom: 100, language: null });
+  await reading.getByRole("group", { name: "Theme" }).getByRole("radio", { name: "Follow system" }).check();
+  assert.deepEqual((await invoke<{ value: object }>("appearance")).value, { theme: "system", allAsAuthored: false, textSize: 16, zoom: 100 });
   await lookUp("serendipity"); // back on the page
 });
 
-test("a word saved with Ctrl+D goes into the Word Book, keeps a note and exports to CSV", async () => {
+test("a word saved with Ctrl+D goes into the Word Book, keeps a note and exports to CSV and TSV", async () => {
   await lookUp("serendipity");
   await page.getByRole("button", { name: "Add to Word Book", pressed: false }).waitFor({ timeout: 10_000 });
 
@@ -605,6 +638,7 @@ test("a word saved with Ctrl+D goes into the Word Book, keeps a note and exports
   if (screenshot) await page.screenshot({ path: screenshot.replace(/\.png$/, "-page.png") });
 
   await page.getByRole("button", { name: "Word Book", exact: true }).click();
+  await page.getByRole("button", { name: "Manage", exact: true }).click();
   await page.getByRole("heading", { level: 1, name: "【Word Book】" }).waitFor({ timeout: 10_000 });
   const column = page.getByRole("listbox", { name: "Headwords" });
   assert.deepEqual(await column.getByRole("option").evaluateAll((options) => options.map((o) => (o as HTMLElement).dataset.headword)), ["serendipity"]);
@@ -613,13 +647,17 @@ test("a word saved with Ctrl+D goes into the Word Book, keeps a note and exports
   await note.press("Enter");
   if (screenshot) await page.screenshot({ path: screenshot });
 
-  await page.getByRole("button", { name: "Export CSV…" }).click();
+  await page.getByRole("button", { name: "Export as CSV…" }).click();
   const file = join(scratch, "exports", "Word Book.csv");
-  await page.getByText(`Exported to ${file}`).waitFor({ timeout: 10_000 });
+  await said(file).waitFor({ timeout: 10_000 });
   const [header, row, ...rest] = readFileSync(file, "utf8").split("\n");
-  assert.equal(header, "Headword,Note,Dictionary,Added");
+  assert.equal(header, "\uFEFFHeadword,Note,Dictionary,Added", "marked as UTF-8, which Excel needs");
   assert.match(row!, /^serendipity,"Finding a book I was not looking for, in a shop\.",Sample English Dictionary,\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
   assert.deepEqual(rest, [""]);
+  await page.getByRole("button", { name: "Export as TSV…" }).click();
+  const tabs = join(scratch, "exports", "Word Book.tsv");
+  await said(tabs).waitFor({ timeout: 10_000 });
+  assert.match(readFileSync(tabs, "utf8"), /^serendipity\tFinding a book I was not looking for, in a shop\.\t/m);
 });
 
 test("History lists committed Lookups, and Back and Forward retrace them", async () => {
@@ -637,7 +675,14 @@ test("History lists committed Lookups, and Back and Forward retrace them", async
   await page.getByRole("button", { name: "Forward" }).click();
   await onPage("cat");
 
-  await page.getByRole("button", { name: "History" }).click();
+  // Back from a word that is not there returns to the last one that was.
+  await search.fill("zzz");
+  await search.press("Enter");
+  await onPage("zzz");
+  await page.getByRole("button", { name: "Back" }).click();
+  await onPage("cat");
+
+  await page.getByRole("button", { name: "History", exact: true }).click();
   await column.getByRole("option", { name: "cat", exact: true }).waitFor({ timeout: 10_000 });
   const history = await column.getByRole("option").evaluateAll((options) => options.map((o) => (o as HTMLElement).dataset.headword));
   assert.deepEqual(history.slice(0, 2), ["cat", "apple"]);
@@ -650,7 +695,7 @@ test("a Group made in the Library is switched from the cover band, and a miss po
   const onPage = (headword: string) =>
     page.waitForFunction((word) => document.querySelector("h1")?.textContent === `【${word}】`, headword, { timeout: 10_000 });
 
-  await page.getByRole("button", { name: "Manage", exact: true }).click();
+  await openPage("Library");
   await page.getByRole("button", { name: "New Group…" }).click();
   await page.getByLabel("Group name", { exact: true }).fill("日本語");
   await page.getByLabel("Group name", { exact: true }).press("Enter");
@@ -858,17 +903,72 @@ test("the global shortcut looks the selection up in the Mini Window, and Esc clo
   await waitUntil("the main window has the focus again", () => page.evaluate(() => document.hasFocus()));
 });
 
+test("what one window changes shows in the other, and only the other is told", async () => {
+  const mini = await pageOf((url) => url.endsWith("/mini.html"));
+  const heard = async (from: Page) => from.evaluate(() => (window as unknown as { __heard?: string[] }).__heard ?? []);
+  for (const window of [page, mini]) {
+    await window.evaluate(async () => {
+      const w = globalThis as unknown as {
+        __heard: string[];
+        __TAURI_INTERNALS__: { transformCallback: (hear: (event: { event: string }) => void) => number; invoke: (cmd: string, args: object) => Promise<unknown>; metadata: { currentWindow: { label: string } } };
+      };
+      w.__heard = [];
+      const { transformCallback, invoke, metadata } = w.__TAURI_INTERNALS__;
+      const target = { kind: "WebviewWindow", label: metadata.currentWindow.label };
+      for (const event of ["history", "entries-changed"]) {
+        await invoke("plugin:event|listen", { event, target, handler: transformCallback(({ event }) => w.__heard.push(event)) });
+      }
+    });
+  }
+  await invoke("change_history", { change: { kind: "record", headword: "apple" } }, page);
+  await waitUntil("the Mini Window hears of it", async () => (await heard(mini)).length === 1);
+  await invoke("change_history", { change: { kind: "record", headword: "cat" } }, mini);
+  await waitUntil("the main window hears of it", async () => (await heard(page)).length === 1);
+  assert.deepEqual([await heard(page), await heard(mini)], [["history"], ["history"]], "neither hears of its own change");
+  // What an Entry may do, and how it shows, reaches one that is open in the other window.
+  const { value } = await invoke<{ value: { dictionaries: { id: string }[] } }>("library");
+  const dictionaryId = value.dictionaries[0]!.id;
+  await invoke("set_allow_network", { dictionaryId, allow: true });
+  await invoke("set_allow_network", { dictionaryId, allow: false });
+  await invoke("set_as_authored", { dictionaryId, asAuthored: false });
+  await waitUntil("the Mini Window hears of each", async () => (await heard(mini)).length === 4);
+  assert.deepEqual(await heard(page), ["history"]);
+});
+
+test("closing the window leaves OpenDict to the Mini Window; starting it again brings the window back, not a second copy", async () => {
+  const visible = () => invoke<boolean>("plugin:window|is_visible", { label: "main" });
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${app!.pid}).CloseMainWindow()`], { stdio: "ignore" });
+  await waitUntil("the window is gone", async () => !(await visible()));
+  assert.equal(app!.exitCode, null, "the shortcut still has someone to answer it");
+
+  const second = spawn(appPath, [], { env: environment, stdio: "ignore" });
+  const code = await new Promise<number | null>((done, fail) => {
+    const late = setTimeout(() => {
+      second.kill();
+      fail(new Error("the second copy kept running on the same data"));
+    }, 15_000);
+    second.once("exit", (code) => {
+      clearTimeout(late);
+      done(code);
+    });
+  });
+  assert.equal(code, 0);
+  assert.equal(app!.exitCode, null, "the first goes on");
+  await waitUntil("its window is back", visible);
+  await waitUntil("and in front", () => page.evaluate(() => document.hasFocus()));
+});
+
 test("the data directory moves into another folder, and the app keeps the reader's data there from then on", async () => {
   const home = join(scratch, "data");
   const synced = join(scratch, "synced");
   await lookUp("apple");
   assert.ok(existsSync(join(home, "history.json")), "History starts in the home folder");
 
-  await page.getByRole("button", { name: "Manage", exact: true }).click();
+  await openPage("Settings");
   const settings = page.getByRole("region", { name: "Your data" });
   await settings.getByText(home, { exact: true }).waitFor({ timeout: 10_000 });
   await settings.getByRole("button", { name: "Move…" }).click();
-  await settings.getByRole("status").filter({ hasText: `Your data is now in ${synced}.` }).waitFor({ timeout: 30_000 });
+  await said(`Your data is now in ${synced}.`).waitFor({ timeout: 30_000 });
   if (process.env.OPENDICT_E2E_DATA_SCREENSHOT) await page.screenshot({ path: process.env.OPENDICT_E2E_DATA_SCREENSHOT });
 
   for (const name of ["history.json", "word-books.json", "preferences.json"]) {
@@ -882,7 +982,6 @@ test("the data directory moves into another folder, and the app keeps the reader
   assert.deepEqual(recorded(), ["cat", "apple"], "History goes on in the new place");
 });
 
-// Runs last: unlocking adds a Dictionary, and with it a headword, to the Library.
 test("the command palette switches the theme and the interface language; shortcuts work inside an Entry", async () => {
   // By element, not by name: the palette's name changes with the interface language.
   const palette = page.locator("dialog[open]");
@@ -938,8 +1037,9 @@ test("the command palette switches the theme and the interface language; shortcu
   await palette.waitFor({ state: "hidden", timeout: 5_000 });
 });
 
+// Near the end: unlocking adds a Dictionary, and with it a headword, to the Library.
 test("a Dictionary that needs a registration code opens once the reader enters it", async () => {
-  await page.getByRole("button", { name: "Manage", exact: true }).click();
+  await openPage("Library");
   const failure = page.getByRole("listitem").filter({ hasText: "sample-bought.mdx" });
   assert.match(await failure.innerText(), /needs its registration code/);
 
@@ -954,10 +1054,27 @@ test("a Dictionary that needs a registration code opens once the reader enters i
 
   await page.getByLabel("Registration code", { exact: true }).fill("0123 4567 89AB CDEF 0123 4567 89AB CDEF");
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByRole("rowheader", { name: /Sample Bought Dictionary/ }).waitFor({ timeout: 10_000 });
+  await page.getByRole("list", { name: "Dictionaries" }).getByRole("listitem").filter({ hasText: "Sample Bought Dictionary" }).waitFor({ timeout: 10_000 });
 
   const search = page.getByRole("combobox", { name: "Type a word" });
   await search.fill("bargain");
   await search.press("Enter");
   await page.frameLocator("iframe").getByText("Something bought for less than it is worth.").waitFor({ timeout: 10_000 });
+});
+
+// Runs last, for there is no app after it.
+test("Ctrl+Q ends OpenDict, keeping the note the reader was writing", async () => {
+  await page.keyboard.press("Control+k");
+  const palette = page.locator("dialog[open]");
+  await palette.getByRole("combobox").fill("Manage the Word Books");
+  await palette.getByRole("combobox").press("Enter");
+  const note = page.getByRole("textbox", { name: "Note for serendipity" });
+  await note.click();
+  await note.fill("Walpole coined it");
+  const exited = new Promise<number | null>((done) => app!.once("exit", done));
+  await page.keyboard.press("Control+q").catch(() => {}); // the page may be gone before it answers
+  const late = setTimeout(() => app!.kill(), 10_000);
+  assert.equal(await exited, 0, "it ended by itself");
+  clearTimeout(late);
+  assert.match(readFileSync(join(scratch, "synced", "word-books.json"), "utf8"), /Walpole coined it/);
 });

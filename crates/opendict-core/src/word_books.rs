@@ -1,18 +1,28 @@
 //! Word Books: named lists of the Headwords a reader saved, each with the Dictionary it came
-//! from, when it was saved and an optional note. All of them are kept in one JSON file,
-//! written whole after every change.
+//! from, when it was saved and an optional note. All of them are kept in one JSON file.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::json_file::JsonFile;
 
 /// Stays the same for as long as the Word Book exists, whatever it is renamed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WordBookId(pub u64);
+
+/// The kinds of file a Word Book can be exported to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportFormat {
+    /// Fields separated by commas.
+    Csv,
+    /// Fields separated by tabs.
+    Tsv,
+}
 
 /// One named Word Book. Its words are newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,13 +59,12 @@ pub struct SavedFrom {
 /// Every Word Book, and which one Ctrl/⌘ + D adds to.
 #[derive(Debug, Clone)]
 pub struct WordBooks {
-    file: PathBuf,
-    stored: Stored,
+    kept: JsonFile<Kept>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Stored {
+struct Kept {
     /// In the order they were made.
     #[serde(default)]
     books: Vec<WordBook>,
@@ -68,143 +77,137 @@ struct Stored {
 }
 
 impl WordBooks {
-    /// Reads the Word Books kept in `file`. A missing file means there are none yet.
+    /// The Word Books kept in `file`: none when there is no such file yet, or when it was
+    /// damaged and had to be [set aside](JsonFile::load).
     pub fn load(file: &Path) -> Result<WordBooks> {
-        let stored = match std::fs::read_to_string(file) {
-            Ok(text) => serde_json::from_str(&text).map_err(|error| problem(file, error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Stored::default(),
-            Err(error) => return Err(problem(file, error)),
-        };
-        Ok(WordBooks {
-            file: file.to_owned(),
-            stored,
-        })
+        let kept = JsonFile::load(file)?;
+        Ok(WordBooks { kept })
+    }
+
+    /// Where the Word Books file went when it was found damaged.
+    pub fn set_aside(&self) -> Option<&Path> {
+        self.kept.set_aside()
+    }
+
+    /// Takes the last change back: a word removed, a Word Book deleted.
+    pub fn undo(&mut self) -> Result<()> {
+        self.kept.undo()
     }
 
     /// Every Word Book, in the order they were made.
     pub fn books(&self) -> &[WordBook] {
-        &self.stored.books
+        &self.kept.books
     }
 
     pub fn book(&self, id: WordBookId) -> Option<&WordBook> {
-        self.stored.books.iter().find(|book| book.id == id)
+        self.kept.books.iter().find(|book| book.id == id)
     }
 
     /// The Word Book new words go into: the one the reader chose last, or `None` while
     /// there are no Word Books.
     pub fn current(&self) -> Option<&WordBook> {
-        self.stored.current.and_then(|id| self.book(id))
+        self.kept.current.and_then(|id| self.book(id))
     }
 
     /// Makes a new, empty Word Book called `name` and chooses it. Returns its id.
     pub fn create(&mut self, name: &str) -> Result<WordBookId> {
         let name = valid_name(name)?;
-        let mut stored = self.stored.clone();
-        let id = WordBookId(stored.next_id);
-        stored.next_id += 1;
-        stored.books.push(WordBook {
-            id,
-            name,
-            words: Vec::new(),
-        });
-        stored.current = Some(id);
-        self.commit(stored)?;
-        Ok(id)
+        self.kept.change(|kept| Ok(kept.create(name)))
     }
 
     /// Gives the Word Book a new name.
     pub fn rename(&mut self, id: WordBookId, name: &str) -> Result<()> {
         let name = valid_name(name)?;
-        let mut stored = self.stored.clone();
-        book_mut(&mut stored, id)?.name = name;
-        self.commit(stored)
+        self.kept.change(|kept| {
+            kept.book_mut(id)?.name = name;
+            Ok(())
+        })
     }
 
     /// Deletes the Word Book and every word in it. If it was the chosen one, the first
     /// Word Book left is chosen instead.
     pub fn delete(&mut self, id: WordBookId) -> Result<()> {
-        let mut stored = self.stored.clone();
-        book_mut(&mut stored, id)?;
-        stored.books.retain(|book| book.id != id);
-        if stored.current == Some(id) {
-            stored.current = stored.books.first().map(|book| book.id);
-        }
-        self.commit(stored)
+        self.kept.change(|kept| {
+            kept.book_mut(id)?;
+            kept.books.retain(|book| book.id != id);
+            if kept.current == Some(id) {
+                kept.current = kept.books.first().map(|book| book.id);
+            }
+            Ok(())
+        })
     }
 
     /// Makes `id` the Word Book new words go into.
     pub fn choose(&mut self, id: WordBookId) -> Result<()> {
-        let mut stored = self.stored.clone();
-        book_mut(&mut stored, id)?;
-        stored.current = Some(id);
-        self.commit(stored)
+        self.kept.change(|kept| {
+            kept.book_mut(id)?;
+            kept.current = Some(id);
+            Ok(())
+        })
     }
 
-    /// Saves `headword` to the Word Book, or removes it if it is there already. Returns
-    /// whether the word is in the Word Book afterwards.
-    pub fn toggle(
+    /// Saves `headword` to the chosen Word Book. One that is there already stays as it is,
+    /// note and all. With no Word Book yet, one called `new_book` is made for it.
+    pub fn save(
         &mut self,
-        book: WordBookId,
         headword: &str,
         saved_from: SavedFrom,
+        new_book: &str,
         at: SystemTime,
-    ) -> Result<bool> {
-        let mut stored = self.stored.clone();
-        let words = &mut book_mut(&mut stored, book)?.words;
-        let saved = match words.iter().position(|word| word.headword == headword) {
-            Some(at) => {
-                words.remove(at);
-                false
+    ) -> Result<()> {
+        let name = valid_name(new_book)?;
+        // Not the id in the file: edited by hand, it may name a Word Book that is not there.
+        let current = self.current().map(|book| book.id);
+        self.kept.change(|kept| {
+            let book = current.unwrap_or_else(|| kept.create(name));
+            let words = &mut kept.book_mut(book)?.words;
+            if !words.iter().any(|word| word.headword == headword) {
+                let word = SavedWord {
+                    headword: headword.to_owned(),
+                    saved_from,
+                    note: None,
+                    added: at,
+                };
+                words.insert(0, word);
             }
-            None => {
-                words.insert(
-                    0,
-                    SavedWord {
-                        headword: headword.to_owned(),
-                        saved_from,
-                        note: None,
-                        added: at,
-                    },
-                );
-                true
-            }
-        };
-        self.commit(stored)?;
-        Ok(saved)
+            Ok(())
+        })
     }
 
     /// Takes `headword` out of the Word Book. A word that is not there is left alone.
     pub fn remove(&mut self, book: WordBookId, headword: &str) -> Result<()> {
-        let mut stored = self.stored.clone();
-        book_mut(&mut stored, book)?
-            .words
-            .retain(|word| word.headword != headword);
-        self.commit(stored)
+        self.kept.change(|kept| {
+            let words = &mut kept.book_mut(book)?.words;
+            words.retain(|word| word.headword != headword);
+            Ok(())
+        })
     }
 
-    /// Sets the note on a saved word; a blank note removes it.
+    /// Sets the note on a saved word, as it was typed; a blank one removes it.
     pub fn set_note(&mut self, book: WordBookId, headword: &str, note: &str) -> Result<()> {
-        let mut stored = self.stored.clone();
-        let word = book_mut(&mut stored, book)?
-            .words
-            .iter_mut()
-            .find(|word| word.headword == headword)
-            .ok_or_else(|| Error::NotInWordBook(headword.to_owned()))?;
-        let note = note.trim();
-        word.note = (!note.is_empty()).then(|| note.to_owned());
-        self.commit(stored)
+        self.kept.change(|kept| {
+            let words = &mut kept.book_mut(book)?.words;
+            let word = words
+                .iter_mut()
+                .find(|word| word.headword == headword)
+                .ok_or_else(|| Error::NotInWordBook(headword.to_owned()))?;
+            word.note = (!note.trim().is_empty()).then(|| note.to_owned());
+            Ok(())
+        })
     }
 
     /// Writes the Word Book to `file` for Anki or a spreadsheet: a header row (Headword,
     /// Note, Dictionary, Added), then one row per word in the Word Book's order. Times are
-    /// UTC in ISO 8601. Fields holding the separator, a quote or a line break are quoted.
-    pub fn export(&self, book: WordBookId, format: ExportFormat, file: &Path) -> Result<()> {
+    /// UTC in ISO 8601. A field that holds the separator, a quote or a line break is
+    /// quoted. The text is UTF-8 and says so (a byte order mark): without it Excel reads
+    /// Chinese and Japanese as gibberish.
+    pub fn export(&self, book: WordBookId, file: &Path, format: ExportFormat) -> Result<()> {
         let book = self.book(book).ok_or(Error::UnknownWordBook(book.0))?;
         let separator = match format {
             ExportFormat::Csv => ',',
             ExportFormat::Tsv => '\t',
         };
-        let mut text = String::new();
+        let mut text = String::from('\u{feff}');
         let mut row = |fields: [&str; 4]| {
             for (at, field) in fields.into_iter().enumerate() {
                 if at > 0 {
@@ -229,39 +232,34 @@ impl WordBooks {
                 &iso_8601(word.added),
             ]);
         }
-        let failed = |error: std::io::Error| Error::Export {
+        // The reader's own file in the reader's own folder: written the way any program
+        // writes one, whatever it is a link to and whoever may read it.
+        std::fs::write(file, text).map_err(|error| Error::File {
             file: file.to_owned(),
             reason: error.to_string(),
-        };
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder).map_err(failed)?;
-        }
-        std::fs::write(file, text).map_err(failed)
-    }
-
-    /// Writes `stored` and keeps it, or keeps what there was if it cannot be written.
-    fn commit(&mut self, stored: Stored) -> Result<()> {
-        let text = serde_json::to_string_pretty(&stored).expect("Word Books serialise");
-        if let Some(folder) = self.file.parent() {
-            std::fs::create_dir_all(folder).map_err(|error| problem(&self.file, error))?;
-        }
-        // A temporary file first, so a crash never leaves half a file.
-        let temporary = self.file.with_extension("json.tmp");
-        std::fs::write(&temporary, text).map_err(|error| problem(&self.file, error))?;
-        std::fs::rename(&temporary, &self.file).map_err(|error| problem(&self.file, error))?;
-        self.stored = stored;
-        Ok(())
+        })
     }
 }
 
-/// The two kinds of file a Word Book exports to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ExportFormat {
-    /// Comma-separated values.
-    Csv,
-    /// Tab-separated values.
-    Tsv,
+impl Kept {
+    fn create(&mut self, name: String) -> WordBookId {
+        let id = WordBookId(self.next_id);
+        self.next_id += 1;
+        self.books.push(WordBook {
+            id,
+            name,
+            words: Vec::new(),
+        });
+        self.current = Some(id);
+        id
+    }
+
+    fn book_mut(&mut self, id: WordBookId) -> Result<&mut WordBook> {
+        self.books
+            .iter_mut()
+            .find(|book| book.id == id)
+            .ok_or(Error::UnknownWordBook(id.0))
+    }
 }
 
 /// `time` in UTC to the second, as `2026-11-17T09:30:00Z`.
@@ -293,14 +291,6 @@ fn iso_8601(time: SystemTime) -> String {
     )
 }
 
-fn book_mut(stored: &mut Stored, id: WordBookId) -> Result<&mut WordBook> {
-    stored
-        .books
-        .iter_mut()
-        .find(|book| book.id == id)
-        .ok_or(Error::UnknownWordBook(id.0))
-}
-
 fn valid_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -309,17 +299,10 @@ fn valid_name(name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-fn problem(file: &Path, error: impl ToString) -> Error {
-    Error::WordBooks {
-        file: file.to_owned(),
-        reason: error.to_string(),
-    }
-}
-
 /// Times are kept as milliseconds since the Unix epoch.
 mod unix_millis {
     use super::{Duration, SystemTime};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     pub fn serialize<S: Serializer>(time: &SystemTime, serializer: S) -> Result<S::Ok, S::Error> {
         let millis = time
@@ -329,7 +312,10 @@ mod unix_millis {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SystemTime, D::Error> {
-        let millis = u64::deserialize(deserializer)?;
-        Ok(SystemTime::UNIX_EPOCH + Duration::from_millis(millis))
+        let millis = Duration::from_millis(u64::deserialize(deserializer)?);
+        // How late a time there can be is up to the system.
+        SystemTime::UNIX_EPOCH
+            .checked_add(millis)
+            .ok_or_else(|| D::Error::custom("a time too far in the future"))
     }
 }

@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-use opendict_core::{DataDirectory, History, Library, Preferences, SavedFrom, WordBooks};
+use opendict_core::{DataDirectory, Error, History, Library, Preferences, SavedFrom, WordBooks};
 use opendict_mdict_fixture::MdxBuilder;
 
 fn sample() -> MdxBuilder {
@@ -32,16 +32,16 @@ fn fill(data: &DataDirectory, dictionaries: &Path) {
     history.record("bank").unwrap();
 
     let mut books = WordBooks::load(&data.word_books_file()).unwrap();
-    let book = books.create("Reading").unwrap();
+    books.create("Reading").unwrap();
     let from = SavedFrom {
         dictionary_id: id.clone(),
         dictionary_title: "Sample".to_owned(),
     };
     books
-        .toggle(
-            book,
+        .save(
             "apple",
             from,
+            "Unused",
             UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         )
         .unwrap();
@@ -71,11 +71,12 @@ fn assert_no_data_in(folder: &Path) {
     );
 }
 
-/// The names in `folder`, sorted.
+/// The names in `folder`, sorted, but for the mark a home folder has from its first move on.
 fn names(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "data-directory-mark")
         .collect();
     names.sort();
     names
@@ -109,7 +110,7 @@ fn contents(data: &DataDirectory) -> (Vec<String>, Vec<String>, Vec<String>, boo
     );
     let html = library
         .look_up("apple")
-        .unwrap()
+        .entries
         .into_iter()
         .map(|entry| entry.html)
         .collect();
@@ -416,6 +417,63 @@ fn a_move_cut_short_by_a_crash_leaves_the_data_where_it_was_and_can_be_tried_aga
     assert_eq!(names(synced.path()), DATA);
 }
 
+/// Computer 1 moves its data into a folder that both sync. Its marker reaches computer 2 with
+/// the data, and goes from there only later: to computer 2 the folder looks like a move
+/// that was cut short.
+#[test]
+fn a_move_into_a_synced_folder_never_clears_what_another_computer_moved_there() {
+    let (home, other_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dictionaries = tempfile::tempdir().unwrap();
+    let other_dictionaries = tempfile::tempdir().unwrap();
+    let synced = tempfile::tempdir().unwrap();
+    let mut data = DataDirectory::locate(home.path()).unwrap();
+    fill(&data, dictionaries.path());
+    let marker = std::cell::RefCell::new(Vec::new());
+    data.relocate(synced.path(), &mut |_| {
+        *marker.borrow_mut() = std::fs::read(synced.path().join(".opendict-moving")).unwrap();
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+
+    let mut other = DataDirectory::locate(other_home.path()).unwrap();
+    fill(&other, other_dictionaries.path());
+    // As it was synced, and as version 0.1 left it.
+    for left in [marker.into_inner(), Vec::new()] {
+        std::fs::write(synced.path().join(".opendict-moving"), left).unwrap();
+        let refused = relocate(&mut other, synced.path()).unwrap_err();
+        assert!(
+            matches!(refused, Error::DataDirectoryHoldsData(_)),
+            "{refused}"
+        );
+        assert_eq!(contents(&data), expected());
+        assert_eq!(contents(&other), expected());
+    }
+
+    // It is there to be used, and then the marker is gone.
+    let other = DataDirectory::use_folder(other_home.path(), synced.path()).unwrap();
+    assert_eq!(contents(&other), expected());
+    assert_eq!(names(synced.path()), DATA);
+}
+
+/// The home folder is this computer's own, whatever the marker in it says: version 0.1 left
+/// it empty.
+#[test]
+fn what_an_older_version_left_behind_at_home_does_not_block_a_move_back() {
+    let home = tempfile::tempdir().unwrap();
+    let dictionaries = tempfile::tempdir().unwrap();
+    let synced = tempfile::tempdir().unwrap();
+    let mut data = DataDirectory::locate(home.path()).unwrap();
+    fill(&data, dictionaries.path());
+    relocate(&mut data, synced.path()).unwrap();
+    std::fs::write(home.path().join(".opendict-moving"), "").unwrap();
+    std::fs::write(home.path().join("history.json"), "left behind").unwrap();
+
+    relocate(&mut data, home.path()).unwrap();
+    assert!(data.is_default());
+    assert_eq!(contents(&data), expected());
+    assert_eq!(names(home.path()), DATA);
+}
+
 /// Keeps the files in `folder` from being removed (but not from being read), as another
 /// program can, until dropped; `None` where that cannot be done.
 fn hold_against_removal(folder: &Path) -> Option<Box<dyn std::any::Any>> {
@@ -555,4 +613,56 @@ fn on_first_start_the_home_folder_need_not_exist_yet() {
 
     assert!(data.is_default());
     assert_eq!(data.history_file(), home.join("history.json"));
+}
+
+/// A file set aside as damaged may still hold the reader's words: it goes where the rest
+/// of their data goes, and a move that is cut short does not leave a copy of it.
+#[test]
+fn files_set_aside_as_damaged_move_with_the_rest() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let to = elsewhere.path().join("OpenDict");
+    let mut data = DataDirectory::locate(home.path()).unwrap();
+    for text in ["[\"apple\"", "{"] {
+        std::fs::write(data.history_file(), text).unwrap();
+        History::load(&data.history_file()).unwrap();
+    }
+    let others = home.path().join("letters.damaged.json");
+    std::fs::write(&others, "not OpenDict's").unwrap();
+
+    let cut_short = data.relocate(&to, &mut |_| ControlFlow::Break(())).unwrap();
+    assert!(cut_short.is_none() && !to.exists());
+
+    relocate(&mut data, &to).unwrap();
+    let aside = ["history.damaged-2.json", "history.damaged.json"];
+    assert_eq!(names(&to), aside);
+    assert_eq!(
+        std::fs::read_to_string(to.join(aside[1])).unwrap(),
+        "[\"apple\""
+    );
+    assert_eq!(
+        names(home.path()),
+        ["data-directory.json", "letters.damaged.json"]
+    );
+}
+
+/// One left in the new place by an earlier use is not the move's to write over, or to take
+/// away again when it fails.
+#[test]
+fn a_folder_that_holds_only_a_damaged_file_is_not_moved_into() {
+    let home = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let mut data = DataDirectory::locate(home.path()).unwrap();
+    std::fs::write(data.history_file(), "[\"apple\"]").unwrap();
+    let theirs = to.path().join("history.damaged.json");
+    std::fs::write(&theirs, "words the reader may still want").unwrap();
+
+    let refused = data.relocate(to.path(), &mut |_| ControlFlow::Break(()));
+
+    assert!(matches!(refused, Err(Error::DataDirectoryHoldsData(_))));
+    assert_eq!(
+        std::fs::read_to_string(&theirs).unwrap(),
+        "words the reader may still want"
+    );
+    assert_eq!(names(home.path()), ["history.json"]);
 }

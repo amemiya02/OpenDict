@@ -86,6 +86,48 @@ fn removing_a_folder_takes_its_dictionaries_out_of_the_library_and_leaves_the_fi
 }
 
 #[test]
+fn a_folder_added_again_gets_its_dictionaries_back_as_the_reader_had_them() {
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("library.json");
+    let (english, japanese) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    put(english.path(), "a.mdx", &dictionary("A"));
+    put(english.path(), "b.mdx", &dictionary("B"));
+    put(japanese.path(), "ja.mdx", &dictionary("J"));
+    let mut library = Library::load(&file).unwrap();
+    library.add_folder(english.path()).unwrap();
+    library.add_folder(japanese.path()).unwrap();
+    let id = |library: &Library, title: &str| {
+        library
+            .dictionaries()
+            .find(|d| d.title == title)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (a, b, j) = (id(&library, "A"), id(&library, "B"), id(&library, "J"));
+    library.place(None, &b, Some(&a)).unwrap();
+    library.place(None, &j, Some(&a)).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&a), false)
+        .unwrap();
+    let group = library.create_group("Exam").unwrap();
+    library
+        .set_in_group(&group, &[j.clone(), b.clone()], true)
+        .unwrap();
+    let before = (titles(&library), library.groups());
+    assert_eq!(before.0, ["B", "J", "A"]);
+
+    library.remove_folder(english.path()).unwrap();
+    assert_eq!(titles(&library), ["J"]);
+    // Also over a start in between.
+    let mut library = Library::load(&file).unwrap();
+    library.add_folder(english.path()).unwrap();
+
+    assert_eq!((titles(&library), library.groups()), before);
+    assert!(!library.dictionaries().find(|d| d.id == a).unwrap().enabled);
+}
+
+#[test]
 fn a_rescan_finds_dictionaries_added_and_drops_dictionaries_removed_on_disk() {
     let data = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
@@ -112,7 +154,9 @@ fn scanning_never_writes_to_a_library_folder() {
     library.add_folder(folder.path()).unwrap();
     library.rescan().unwrap();
     let id = library.dictionaries().next().unwrap().id.clone();
-    library.set_enabled(&id, false).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&id), false)
+        .unwrap();
     library.remove_folder(folder.path()).unwrap();
 
     assert_eq!(snapshot(folder.path()), before);
@@ -221,4 +265,30 @@ fn a_scan_made_before_the_library_changed_is_not_put_in_place() {
     assert!(!library.finish_scan(stale).unwrap());
     assert_eq!(titles(&library), ["First", "Second"]);
     assert_eq!(library.folders().len(), 2);
+}
+
+/// The reader deletes a Group while a folder is still being scanned, and takes that back
+/// once the scan is done.
+#[test]
+fn undo_takes_back_what_the_reader_did_and_leaves_what_a_scan_found() {
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("library.json");
+    let folder = tempfile::tempdir().unwrap();
+    put(folder.path(), "one.mdx", &dictionary("One"));
+    let mut library = Library::load(&file).unwrap();
+    library.add_folder(folder.path()).unwrap();
+    library.create_group("English").unwrap();
+    let group = library.groups()[0].id.clone();
+
+    put(folder.path(), "two.mdx", &dictionary("Two"));
+    let scan = library.scan();
+    library.delete_group(&group).unwrap();
+    assert!(library.finish_scan(scan.run()).unwrap());
+    library.undo().unwrap();
+
+    for library in [&library, &Library::load(&file).unwrap()] {
+        assert_eq!(library.groups()[0].name, "English");
+        assert_eq!(library.folders().len(), 1);
+        assert_eq!(titles(library), ["One", "Two"]);
+    }
 }

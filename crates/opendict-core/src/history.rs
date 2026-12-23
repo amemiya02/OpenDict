@@ -1,21 +1,20 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::json_file::JsonFile;
 
 /// The headwords the reader committed Lookups for (Enter, a click, a followed link),
-/// newest first, each listed once. Kept in one JSON file; every change is written
-/// straight away.
+/// newest first, each listed once. Every change is written straight away.
 #[derive(Debug, Clone)]
 pub struct History {
-    file: PathBuf,
-    stored: Stored,
+    kept: JsonFile<Kept>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Stored {
+struct Kept {
     /// Newest first.
     #[serde(default)]
     headwords: Vec<String>,
@@ -25,62 +24,57 @@ impl History {
     /// How many Lookups History keeps; older ones fall off the end.
     pub const LIMIT: usize = 1000;
 
-    /// Reads History from `file`. A missing file means an empty History.
+    /// The History kept in `file`: empty when there is none yet, or when the file was
+    /// damaged and had to be [set aside](JsonFile::load).
     pub fn load(file: &Path) -> Result<History> {
-        let stored = match std::fs::read_to_string(file) {
-            Ok(text) => serde_json::from_str(&text).map_err(|error| problem(file, error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Stored::default(),
-            Err(error) => return Err(problem(file, error)),
-        };
-        Ok(History {
-            file: file.to_owned(),
-            stored,
-        })
+        let kept = JsonFile::load(file)?;
+        Ok(History { kept })
+    }
+
+    /// Where the History file went when it was found damaged.
+    pub fn set_aside(&self) -> Option<&Path> {
+        self.kept.set_aside()
     }
 
     /// The recorded headwords, newest first.
     pub fn headwords(&self) -> &[String] {
-        &self.stored.headwords
+        &self.kept.headwords
     }
 
-    /// Records a Lookup of `headword` as the newest, and saves. A headword already in
-    /// History moves to the top. Blank text is not a Lookup and is ignored.
+    /// Records a Lookup of `headword` as the newest. A headword already in History moves
+    /// to the top. Blank text is not a Lookup and is ignored.
     pub fn record(&mut self, headword: &str) -> Result<()> {
         let headword = headword.trim();
-        if headword.is_empty() {
+        let newest = self.kept.headwords.first().map(String::as_str);
+        if headword.is_empty() || newest == Some(headword) {
             return Ok(());
         }
-        let headwords = &mut self.stored.headwords;
-        if headwords.first().is_some_and(|newest| newest == headword) {
-            return Ok(());
-        }
-        headwords.retain(|known| known != headword);
-        headwords.insert(0, headword.to_owned());
-        headwords.truncate(Self::LIMIT);
-        self.save()
+        self.kept.change(|kept| {
+            kept.headwords.retain(|known| known != headword);
+            kept.headwords.insert(0, headword.to_owned());
+            kept.headwords.truncate(Self::LIMIT);
+            Ok(())
+        })
     }
 
-    /// Forgets every Lookup, and saves.
+    /// Forgets one Lookup.
+    pub fn forget(&mut self, headword: &str) -> Result<()> {
+        self.kept.change(|kept| {
+            kept.headwords.retain(|known| known != headword);
+            Ok(())
+        })
+    }
+
+    /// Forgets every Lookup.
     pub fn clear(&mut self) -> Result<()> {
-        self.stored.headwords.clear();
-        self.save()
+        self.kept.change(|kept| {
+            kept.headwords.clear();
+            Ok(())
+        })
     }
 
-    /// Writes to a temporary file first so a crash never leaves a half-written file.
-    fn save(&self) -> Result<()> {
-        let text = serde_json::to_string_pretty(&self.stored).expect("History serialises");
-        if let Some(folder) = self.file.parent() {
-            std::fs::create_dir_all(folder).map_err(|error| problem(&self.file, error))?;
-        }
-        let temporary = self.file.with_extension("json.tmp");
-        std::fs::write(&temporary, text).map_err(|error| problem(&self.file, error))?;
-        std::fs::rename(&temporary, &self.file).map_err(|error| problem(&self.file, error))
-    }
-}
-
-fn problem(file: &Path, error: impl ToString) -> Error {
-    Error::History {
-        file: file.to_owned(),
-        reason: error.to_string(),
+    /// Takes the last change back.
+    pub fn undo(&mut self) -> Result<()> {
+        self.kept.undo()
     }
 }

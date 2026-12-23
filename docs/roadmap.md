@@ -47,7 +47,9 @@ Vocabulary (Dictionary, Library, Group, Entry, Lookup and so on) is defined in [
   - Normalization ignores case, diacritics, full-width vs half-width forms, Simplified vs Traditional characters, and hiragana vs katakana.
   - Lemmatization uses rule tables for English inflection and Japanese conjugation.
   - There is no sentence segmentation.
-- **Mini Window.** A global shortcut copies the current selection and opens the Mini Window near the pointer; Esc closes it. The main window has its own shortcut.
+- **One copy at a time.** Starting the app while it runs brings the running one forward. Two copies on one data directory would each save what they hold over what the other saved.
+- **The window does not wait for the Library.** The Library Folders may be on a slow or sleeping disk: the window opens at once and the Library is opened beside it.
+- **Mini Window.** A global shortcut copies the current selection and opens the Mini Window beside it; Esc closes it. The main window has its own shortcut. Closing the main window leaves OpenDict running for as long as the Mini Window can be summoned.
 - **Word Books.** Several per user. Each record keeps the headword, the source Dictionary, an optional note and the time it was added. There is no spaced-repetition study mode; export to CSV/TSV, which Anki can import.
 - **Releases.** GitHub Actions builds for all three platforms and publishes to GitHub Releases. The app updates itself from there using Tauri's updater, which is signed with a self-generated key. Installers are not code-signed for now.
 

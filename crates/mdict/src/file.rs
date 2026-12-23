@@ -1,8 +1,9 @@
 //! The layout MDX and MDD files share: header, key section, record section.
 
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use memmap2::Mmap;
 
@@ -117,7 +118,8 @@ pub(crate) struct Sections {
     /// How many keys the key section says it holds.
     pub(crate) key_count: usize,
     records: RecordSection,
-    last_record_block: Mutex<Option<(usize, Arc<Vec<u8>>)>>,
+    /// The record blocks decompressed last, the most recent at the end.
+    recent_blocks: Mutex<Vec<(usize, Arc<Vec<u8>>)>>,
 }
 
 /// Where a key block is stored, how many keys it holds, and the first and last keys the
@@ -133,21 +135,31 @@ struct KeyBlock {
     plain_len: usize,
 }
 
-/// An open MDX or MDD file with every key read: the header and every key are read at
-/// open; records are decompressed only when asked for.
-pub(crate) struct MdictFile {
-    sections: Sections,
+/// Every key of a file, read in one go and kept, for looking records up by key.
+pub(crate) struct AllKeys {
     /// Every key in file order.
     pub(crate) keys: Vec<Key>,
-    /// Every distinct record offset in ascending order: a record ends where the next begins.
+    /// The name each key is looked up by and its place in `keys`, sorted.
+    names: Vec<(String, usize)>,
+    /// Every distinct record start in ascending order (a record ends where the next
+    /// begins), then the end of the record stream.
     record_starts: Vec<u64>,
 }
 
-impl std::ops::Deref for MdictFile {
-    type Target = Sections;
-
-    fn deref(&self) -> &Sections {
-        &self.sections
+impl AllKeys {
+    /// Where the records filed under `name` lie, in file order.
+    pub(crate) fn filed_under(&self, name: &str) -> impl Iterator<Item = Range<u64>> {
+        let first = self
+            .names
+            .partition_point(|(known, _)| known.as_str() < name);
+        self.names[first..]
+            .iter()
+            .take_while(move |(known, _)| known == name)
+            .map(|&(_, at)| {
+                let start = self.keys[at].record_offset;
+                let next = self.record_starts.partition_point(|&s| s <= start);
+                start..self.record_starts[next]
+            })
     }
 }
 
@@ -220,7 +232,7 @@ impl Sections {
             key_blocks,
             key_count,
             records,
-            last_record_block: Mutex::new(None),
+            recent_blocks: Mutex::new(Vec::new()),
         })
     }
 
@@ -235,9 +247,16 @@ impl Sections {
         (&block.first, &block.last)
     }
 
-    /// Every key in file order, with every distinct record start in ascending order (a
-    /// record ends where the next begins). Decompresses every key block.
-    pub(crate) fn all_keys(&self) -> Result<(Vec<Key>, Vec<u64>)> {
+    /// Every key, read the first time it is asked for and then kept in `cell`, to be
+    /// looked up by `name` of its text.
+    pub(crate) fn all_keys<'a>(
+        &self,
+        cell: &'a OnceLock<AllKeys>,
+        name: impl Fn(&str) -> String,
+    ) -> Result<&'a AllKeys> {
+        if let Some(all) = cell.get() {
+            return Ok(all);
+        }
         let mut keys = Vec::with_capacity(self.key_count.min(1 << 20));
         for index in 0..self.key_block_count() {
             keys.extend(self.key_block(index)?);
@@ -245,19 +264,29 @@ impl Sections {
         if keys.len() != self.key_count {
             return Err(Error::Corrupt("the key index does not add up"));
         }
-
         let mut record_starts: Vec<u64> = keys.iter().map(|key| key.record_offset).collect();
+        record_starts.push(self.records.total);
         record_starts.sort_unstable();
         record_starts.dedup();
-        if record_starts
-            .last()
-            .is_some_and(|&last| last >= self.records.total)
+        if keys
+            .iter()
+            .any(|key| key.record_offset >= self.records.total)
         {
             return Err(Error::Corrupt(
                 "a record offset lies past the record section",
             ));
         }
-        Ok((keys, record_starts))
+        let mut names: Vec<(String, usize)> = keys
+            .iter()
+            .enumerate()
+            .map(|(at, key)| (name(&key.text), at))
+            .collect();
+        names.sort_unstable();
+        Ok(cell.get_or_init(|| AllKeys {
+            keys,
+            names,
+            record_starts,
+        }))
     }
 
     /// Decompresses key block `index` and reads its keys.
@@ -275,12 +304,10 @@ impl Sections {
         self.records.total
     }
 
-    /// The bytes of the record stream in `start..end`, decompressing only the blocks
-    /// that hold them.
-    pub(crate) fn record_bytes(&self, start: u64, end: u64) -> Result<Vec<u8>> {
-        if start > end || end > self.records.total {
-            return Err(Error::Corrupt("a record lies outside the record section"));
-        }
+    /// The bytes of the record stream in `span`, decompressing only the blocks that hold
+    /// them.
+    pub(crate) fn record_bytes(&self, span: Range<u64>) -> Result<Vec<u8>> {
+        let Range { start, end } = check(span, self.records.total)?;
         let blocks = &self.records.blocks;
         let mut index = blocks
             .partition_point(|b| b.stream_start <= start)
@@ -304,17 +331,17 @@ impl Sections {
         Ok(out)
     }
 
-    /// Record block `index`, decompressed. The last one is kept, because the records
-    /// under one headword (and the steps of a redirect) usually share a block.
+    /// Record block `index`, decompressed. The last few are kept: the records under one
+    /// headword, the steps of its redirects and its neighbours usually share them.
     fn record_block(&self, index: usize, block: &RecordBlock) -> Result<Arc<Vec<u8>>> {
-        let mut last = self
-            .last_record_block
+        const KEPT: usize = 4;
+        let mut recent = self
+            .recent_blocks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((cached, plain)) = &*last
-            && *cached == index
-        {
-            return Ok(Arc::clone(plain));
+        if let Some(at) = recent.iter().position(|(known, _)| *known == index) {
+            recent[at..].rotate_left(1);
+            return Ok(Arc::clone(&recent[recent.len() - 1].1));
         }
         let stored = self
             .map
@@ -323,35 +350,11 @@ impl Sections {
                 "a record block lies past the end of the file",
             ))?;
         let plain = Arc::new(block::decompress(stored, block.plain_len)?);
-        *last = Some((index, Arc::clone(&plain)));
+        if recent.len() == KEPT {
+            recent.remove(0);
+        }
+        recent.push((index, Arc::clone(&plain)));
         Ok(plain)
-    }
-}
-
-impl MdictFile {
-    pub(crate) fn open(
-        path: &Path,
-        kind: Kind,
-        registration: Option<&Registration>,
-    ) -> Result<MdictFile> {
-        let sections = Sections::open(path, kind, registration)?;
-        let (keys, record_starts) = sections.all_keys()?;
-        Ok(MdictFile {
-            sections,
-            keys,
-            record_starts,
-        })
-    }
-
-    /// The raw bytes of the record that starts at `start`: up to the next record's start.
-    pub(crate) fn record(&self, start: u64) -> Result<Vec<u8>> {
-        let next = self.record_starts.partition_point(|&s| s <= start);
-        let end = self
-            .record_starts
-            .get(next)
-            .copied()
-            .unwrap_or(self.records.total);
-        self.record_bytes(start, end)
     }
 }
 
@@ -583,4 +586,36 @@ fn read_record_section(
         blocks,
         total: stream_start,
     })
+}
+
+/// The longest record there can be, in bytes; far longer than any picture or recording in
+/// a dictionary. The keys say where a record ends, so a damaged or hostile file could
+/// otherwise have the whole record section, blown up a thousandfold, taken for one.
+const MAX_RECORD: u64 = 256 * 1024 * 1024;
+
+/// `span`, if there can be a record there in a record stream of `total` bytes.
+fn check(span: Range<u64>, total: u64) -> Result<Range<u64>> {
+    if span.start > span.end || span.end > total {
+        return Err(Error::Corrupt("a record lies outside the record section"));
+    }
+    if span.end - span.start > MAX_RECORD {
+        return Err(Error::Corrupt("a record is too long"));
+    }
+    Ok(span)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_lies_within_the_stream_and_is_no_longer_than_one_can_be() {
+        let total = 4 * MAX_RECORD;
+        for span in [0..0, 5..9, total..total, 1..MAX_RECORD + 1] {
+            assert_eq!(check(span.clone(), total).unwrap(), span);
+        }
+        for span in [Range { start: 9, end: 5 }, 0..total + 1, 0..MAX_RECORD + 1] {
+            assert!(matches!(check(span, total), Err(Error::Corrupt(_))));
+        }
+    }
 }

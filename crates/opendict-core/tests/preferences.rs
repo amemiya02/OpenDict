@@ -1,6 +1,12 @@
 //! Per-Dictionary preferences, kept in a file the core owns.
 
-use opendict_core::{Language, Preferences, Theme};
+use opendict_core::{Appearance, AppearanceChange, Language, Preferences, Theme};
+
+fn show_all_as_authored(preferences: &mut Preferences, all_as_authored: bool) {
+    preferences
+        .change_appearance(AppearanceChange::AllAsAuthored(all_as_authored))
+        .unwrap();
+}
 
 #[test]
 fn dictionaries_have_no_network_access_by_default() {
@@ -43,24 +49,83 @@ fn network_access_can_be_withdrawn() {
 }
 
 #[test]
-fn a_damaged_preferences_file_is_an_error() {
+fn how_the_page_reads_starts_at_the_defaults_and_is_remembered() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("preferences.json");
-    std::fs::write(&file, "{ not json").unwrap();
+    let mut preferences = Preferences::load(&file).unwrap();
+    assert_eq!(
+        preferences.appearance(),
+        Appearance {
+            theme: Theme::System,
+            all_as_authored: false,
+            text_size: 16,
+            zoom: 100,
+            language: None,
+        }
+    );
 
-    assert!(Preferences::load(&file).is_err());
+    for change in [
+        AppearanceChange::Theme(Theme::Dark),
+        AppearanceChange::AllAsAuthored(true),
+        AppearanceChange::TextSize(20),
+        AppearanceChange::Zoom(125),
+        AppearanceChange::Language(Some(Language::Ja)),
+    ] {
+        preferences.change_appearance(change).unwrap();
+    }
+
+    let chosen = Appearance {
+        theme: Theme::Dark,
+        all_as_authored: true,
+        text_size: 20,
+        zoom: 125,
+        language: Some(Language::Ja),
+    };
+    assert_eq!(preferences.appearance(), chosen);
+    assert_eq!(Preferences::load(&file).unwrap().appearance(), chosen);
 }
 
 #[test]
-fn the_theme_follows_the_system_until_the_reader_picks_one_and_is_remembered() {
+fn text_size_and_page_zoom_stay_within_readable_limits() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("preferences.json");
-
     let mut preferences = Preferences::load(&file).unwrap();
-    assert_eq!(preferences.theme(), Theme::System);
-    preferences.set_theme(Theme::Dark).unwrap();
+    for (asked, given) in [((2, 5), (10, 50)), ((400, 1000), (32, 200))] {
+        for change in [
+            AppearanceChange::TextSize(asked.0),
+            AppearanceChange::Zoom(asked.1),
+        ] {
+            preferences.change_appearance(change).unwrap();
+        }
+        let set = preferences.appearance();
+        assert_eq!((set.text_size, set.zoom), given);
+    }
+    // Nor does a hand-edited file make the page unreadable.
+    std::fs::write(&file, r#"{ "textSize": 1, "zoom": 5000 }"#).unwrap();
+    let appearance = Preferences::load(&file).unwrap().appearance();
+    assert_eq!((appearance.text_size, appearance.zoom), (10, 200));
+}
 
-    assert_eq!(Preferences::load(&file).unwrap().theme(), Theme::Dark);
+/// The file as OpenDict 0.1 wrote it.
+#[test]
+fn preferences_from_earlier_versions_are_kept() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("preferences.json");
+    let written = r#"{
+      "dictionaries": { "a": { "allowNetwork": true }, "b": { "allowNetwork": false, "asAuthored": true } },
+      "theme": "dark", "allAsAuthored": false, "textSize": 18, "zoom": 110, "language": "zh-CN"
+    }"#;
+    std::fs::write(&file, written).unwrap();
+
+    let preferences = Preferences::load(&file).unwrap();
+
+    assert_eq!(preferences.set_aside(), None);
+    assert!(preferences.allows_network("a") && !preferences.allows_network("b"));
+    assert!(!preferences.as_authored("a") && preferences.as_authored("b"));
+    let appearance = preferences.appearance();
+    assert_eq!(appearance.theme, Theme::Dark);
+    assert_eq!((appearance.text_size, appearance.zoom), (18, 110));
+    assert_eq!(appearance.language, Some(Language::ZhCn));
 }
 
 #[test]
@@ -83,10 +148,10 @@ fn every_dictionary_can_be_shown_as_authored_at_once_including_ones_added_later(
     let file = folder.path().join("preferences.json");
 
     let mut preferences = Preferences::load(&file).unwrap();
-    preferences.set_all_as_authored(true).unwrap();
+    show_all_as_authored(&mut preferences, true);
 
     let mut reloaded = Preferences::load(&file).unwrap();
-    assert!(reloaded.all_as_authored());
+    assert!(reloaded.appearance().all_as_authored);
     assert!(reloaded.as_authored("added-later.mdx"));
 
     // One Dictionary can still be recoloured on its own.
@@ -102,36 +167,10 @@ fn the_global_switch_overrides_earlier_choices_for_single_dictionaries() {
 
     let mut preferences = Preferences::load(&file).unwrap();
     preferences.set_as_authored("maps.mdx", true).unwrap();
-    preferences.set_all_as_authored(false).unwrap();
+    show_all_as_authored(&mut preferences, true);
+    show_all_as_authored(&mut preferences, false);
 
     assert!(!Preferences::load(&file).unwrap().as_authored("maps.mdx"));
-}
-
-#[test]
-fn text_size_and_page_zoom_start_at_the_defaults_and_are_remembered() {
-    let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("preferences.json");
-
-    let mut preferences = Preferences::load(&file).unwrap();
-    assert_eq!(preferences.text_size(), 16);
-    assert_eq!(preferences.zoom(), 100);
-    assert_eq!(preferences.set_text_size(20).unwrap(), 20);
-    assert_eq!(preferences.set_zoom(125).unwrap(), 125);
-
-    let reloaded = Preferences::load(&file).unwrap();
-    assert_eq!(reloaded.text_size(), 20);
-    assert_eq!(reloaded.zoom(), 125);
-}
-
-#[test]
-fn text_size_and_page_zoom_stay_within_readable_limits() {
-    let folder = tempfile::tempdir().unwrap();
-    let mut preferences = Preferences::load(&folder.path().join("preferences.json")).unwrap();
-
-    assert_eq!(preferences.set_text_size(2).unwrap(), 10);
-    assert_eq!(preferences.set_text_size(400).unwrap(), 32);
-    assert_eq!(preferences.set_zoom(5).unwrap(), 50);
-    assert_eq!(preferences.set_zoom(1000).unwrap(), 200);
 }
 
 #[test]
@@ -150,44 +189,13 @@ fn reading_preferences_and_network_access_live_side_by_side() {
 }
 
 #[test]
-fn the_interface_language_follows_the_system_until_the_reader_picks_one_and_is_remembered() {
-    let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("preferences.json");
-
-    let mut preferences = Preferences::load(&file).unwrap();
-    assert_eq!(preferences.language(), None);
-    preferences.set_language(Some(Language::Ja)).unwrap();
-    assert_eq!(
-        Preferences::load(&file).unwrap().language(),
-        Some(Language::Ja)
-    );
-
-    preferences.set_language(None).unwrap();
-    assert_eq!(Preferences::load(&file).unwrap().language(), None);
-}
-
-#[test]
-fn the_interface_language_is_stored_as_its_language_tag() {
-    let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("preferences.json");
-
-    let mut preferences = Preferences::load(&file).unwrap();
-    preferences.set_language(Some(Language::ZhCn)).unwrap();
-
-    let text = std::fs::read_to_string(&file).unwrap();
-    let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(stored["language"], "zh-CN");
-    assert_eq!(serde_json::to_value(Language::En).unwrap(), "en");
-}
-
-#[test]
 fn a_language_the_app_does_not_have_falls_back_to_the_system() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("preferences.json");
     std::fs::write(&file, r#"{ "theme": "dark", "language": "fr" }"#).unwrap();
 
-    let preferences = Preferences::load(&file).unwrap();
+    let appearance = Preferences::load(&file).unwrap().appearance();
 
-    assert_eq!(preferences.language(), None);
-    assert_eq!(preferences.theme(), Theme::Dark);
+    assert_eq!(appearance.language, None);
+    assert_eq!(appearance.theme, Theme::Dark);
 }

@@ -4,9 +4,10 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The file the Library is recorded in could not be read or written.
-    #[error("cannot read or write the Library file {file}: {reason}")]
-    LibraryFile { file: PathBuf, reason: String },
+    /// A file of the reader's (the Library record, preferences, Word Books, History, an
+    /// export) could not be read or written.
+    #[error("cannot read or write {}: {reason}", file.display())]
+    File { file: PathBuf, reason: String },
 
     /// The Library Folder could not be read.
     #[error("cannot read the Library Folder {folder}: {source}")]
@@ -14,18 +15,6 @@ pub enum Error {
         folder: PathBuf,
         source: std::io::Error,
     },
-
-    /// The preferences file could not be read or written.
-    #[error("cannot read or write the preferences file {file}: {reason}")]
-    Preferences { file: PathBuf, reason: String },
-
-    /// The Word Books file could not be read or written.
-    #[error("cannot read or write the Word Books file {file}: {reason}")]
-    WordBooks { file: PathBuf, reason: String },
-
-    /// A Word Book could not be exported to this file.
-    #[error("cannot export to {file}: {reason}")]
-    Export { file: PathBuf, reason: String },
 
     /// There is no Word Book with this id.
     #[error("there is no Word Book {0}")]
@@ -38,10 +27,6 @@ pub enum Error {
     /// A Word Book needs a name that is not blank.
     #[error("a Word Book needs a name")]
     BlankWordBookName,
-
-    /// The History file could not be read or written.
-    #[error("cannot read or write the History file {file}: {reason}")]
-    History { file: PathBuf, reason: String },
 
     /// The data directory, or a folder it was being moved to, could not be read or
     /// written.

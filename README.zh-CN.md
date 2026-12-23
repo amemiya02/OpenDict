@@ -46,7 +46,7 @@ OpenDict 启动时会检查更新。有新版本时，点击「安装并重新�
 
 ## 快速上手
 
-1. 打开「词库与设置 → 添加文件夹…」，选择存放 `.mdx` 文件的目录。配套的 `.mdd` 文件放在同一目录。OpenDict 会原地建立索引，应用本身不附带词典。
+1. 打开「词库 → 添加文件夹…」，选择存放 `.mdx` 文件的目录。配套的 `.mdd` 文件放在同一目录。OpenDict 会原地建立索引，应用本身不附带词典。
 2. 在搜索框输入词头。按 **↑** 或 **↓** 切换联想词，按 **Enter** 查词。
 3. 点击右侧索引中的词典可跳到对应释义。点击「命令」或按 **Ctrl+K**（macOS 为 **⌘K**），可以搜索设置和常用操作。
 
@@ -56,7 +56,9 @@ OpenDict 启动时会检查更新。有新版本时，点击「安装并重新�
 
 ### 在迷你窗口查选中的词
 
-在其他应用中选中一个词，按「查询选中的文字」快捷键，释义会出现在迷你窗口中。按 **Esc** 回到原处。可在「词库与设置 → 迷你窗口」查看和修改快捷键。
+在其他应用中选中一个词，按「查询选中的文字」快捷键，释义会出现在迷你窗口中。按 **Esc** 回到原处。可在「设置 → 迷你窗口」查看和修改快捷键。
+
+为了让快捷键一直可用，关闭主窗口后 OpenDict 仍在运行。要退出，请在主窗口按 **Ctrl+Q**（macOS 为 **⌘Q**）。如果关掉了所有快捷键和剪贴板查词，关闭主窗口就会退出。
 
 <p align="center">
   <img src="docs/screenshots/mini-window.png" width="360" alt="深色主题下的 OpenDict 迷你窗口，显示释义和在主窗口打开的按钮">
@@ -64,9 +66,9 @@ OpenDict 启动时会检查更新。有新版本时，点击「安装并重新�
 
 ### 保存生词和笔记
 
-点击「加入生词本」即可收藏当前词。可在「生词本」里创建多个词本、为词条写笔记，或导出为 CSV 和 TSV。
+点击「加入生词本」即可收藏当前词。可在「生词本 → 管理」里创建多个词本、为词条写笔记，或导出为 CSV 和 TSV。
 
-[![生词本内有四个生词、笔记、来源词典和 CSV、TSV 导出按钮](docs/screenshots/word-book.png)](docs/screenshots/word-book.png)
+[![生词本内有四个生词、笔记和来源词典](docs/screenshots/word-book.png)](docs/screenshots/word-book.png)
 
 ## 开发
 
@@ -94,6 +96,8 @@ OPENDICT_LIBRARY_FOLDER="$(cd ../../sample-library && pwd)" npm run tauri -- dev
 $env:OPENDICT_LIBRARY_FOLDER = (Resolve-Path '../../sample-library').Path
 npm.cmd run tauri -- dev
 ```
+
+开发版的数据存放在单独的文件夹里，不会影响已安装的 OpenDict。
 
 运行前端检查并完成构建后，再运行 Rust 工作区测试。
 

@@ -1,55 +1,47 @@
-import type { FormEvent, KeyboardEvent, Ref, SyntheticEvent } from "react";
+import type { KeyboardEvent, Ref } from "react";
 import { useI18n } from "../i18n";
+import { composing } from "../lib/text";
 import { LIST_ID } from "./HeadwordColumn";
-
-/** An IME is composing: its keys and its text are not the reader's yet. */
-function composing(event: SyntheticEvent) {
-  const native = event.nativeEvent as Partial<globalThis.KeyboardEvent & InputEvent>;
-  return Boolean(native.isComposing) || native.keyCode === 229;
-}
+import { Icon } from "./kit";
 
 /**
- * The slip of India Paper set into the cover band. It drives the headword column: what
- * the reader types asks for suggestions, ↑ and ↓ move through them, and Enter commits.
- * Nothing happens while an IME is composing; the composed text counts once it is done.
+ * The slip of India Paper set into the cover band. It drives the window from the keyboard:
+ * what the reader types is their query, ↑ and ↓ move through the headwords, Enter commits
+ * and Page Up and Down turn the page beneath it. Nothing happens while an IME is composing;
+ * the composed text counts once it is done.
  */
 export function SearchField({
   value,
   activeOption,
-  onChange,
+  onType,
   onQuery,
   onMove,
   onCommit,
-  onEscape,
+  onPage,
+  onForget,
   onBlur,
   compact = false,
-  inputRef,
+  ref,
 }: {
   value: string;
-  /** The id of the current suggestion, if any. */
-  activeOption: string | undefined;
-  /** The text changed (also while composing). */
-  onChange: (value: string) => void;
-  /** The reader's query changed (never mid-composition). */
+  /** The id of the current headword's row, if any. */
+  activeOption?: string;
+  /** The text changed, mid-composition. */
+  onType: (text: string) => void;
+  /** The reader's query changed. */
   onQuery: (query: string) => void;
   onMove: (by: number) => void;
   onCommit: () => void;
-  /** Esc, outside an IME composition. */
-  onEscape?: () => void;
+  /** Scrolls the page by a screen, up (-1) or down (1). */
+  onPage: (by: 1 | -1) => void;
+  /** Shift+Delete, where the list can forget its current headword. */
+  onForget?: () => void;
   onBlur?: () => void;
-  /**
-   * The Mini Window's field: it fills its band, sets the query a size smaller and drives
-   * no headword column (a search box, not a combobox).
-   */
+  /** The Mini Window's field: it fills its band and has no headword column to drive. */
   compact?: boolean;
-  inputRef?: Ref<HTMLInputElement>;
+  ref?: Ref<HTMLInputElement>;
 }) {
   const { t } = useI18n();
-
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    onCommit();
-  }
 
   function keyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (composing(event)) {
@@ -57,45 +49,44 @@ export function SearchField({
       if (event.key === "Enter") event.preventDefault();
       return;
     }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      onMove(event.key === "ArrowDown" ? 1 : -1);
-    } else if (event.key === "Escape") {
-      onEscape?.();
-    }
+    if (event.altKey || event.ctrlKey || event.metaKey) return; // the window's shortcuts
+    if (event.key === "ArrowDown") onMove(1);
+    else if (event.key === "ArrowUp") onMove(-1);
+    else if (event.key === "PageDown") onPage(1);
+    else if (event.key === "PageUp") onPage(-1);
+    else if (event.key === "Delete" && event.shiftKey && onForget) onForget();
+    else return;
+    event.preventDefault();
   }
 
   return (
     <form
       role="search"
-      // On macOS the cover band drags the window; the slip of paper set into it does not.
+      // Where the cover band drags the window, the slip of paper set into it does not.
       data-tauri-drag-region="false"
-      onSubmit={submit}
-      className={`${compact ? "h-7 flex-1" : "h-8 w-[620px] shrink"} flex min-w-0 items-center gap-xs rounded-sharp bg-field pr-1.5 pl-0.75 text-field-text focus-within:outline focus-within:outline-offset-1 focus-within:outline-on-cover`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        onCommit();
+      }}
+      className={`flex min-w-0 items-center gap-xs rounded-sharp bg-field pr-1.5 pl-0.5 text-field-text focus-within:outline focus-within:outline-offset-1 focus-within:outline-on-cover ${compact ? "h-control flex-1" : "h-8 w-155 shrink"}`}
     >
       <button
         type="submit"
         aria-label={t.lookUp}
-        className="grid size-6.5 place-items-center rounded-sharp text-field-text-secondary hover:bg-field-hover hover:text-field-text"
+        className="grid size-row flex-none place-items-center rounded-sharp text-field-text-secondary hover:bg-field-hover hover:text-field-text"
       >
-        <svg className="size-4 fill-none stroke-current stroke-[1.5]" viewBox="0 0 16 16" aria-hidden="true" strokeLinecap="round">
-          <circle cx="7" cy="7" r="4.5" />
-          <path d="M10.5 10.5 14 14" />
-        </svg>
+        <Icon name="search" />
       </button>
       <input
-        ref={inputRef}
+        ref={ref}
         type="text"
-        aria-label={t.searchLabel}
+        aria-label={t.typeWord}
         {...(compact
           ? { role: "searchbox" }
           : { role: "combobox", "aria-controls": LIST_ID, "aria-expanded": true, "aria-autocomplete": "list" as const, "aria-activedescendant": activeOption })}
-        placeholder={t.searchPlaceholder}
+        placeholder={t.typeWord}
         value={value}
-        onChange={(event) => {
-          onChange(event.target.value);
-          if (!composing(event)) onQuery(event.target.value);
-        }}
+        onChange={(event) => (composing(event) ? onType : onQuery)(event.target.value)}
         onCompositionEnd={(event) => onQuery(event.currentTarget.value)}
         onKeyDown={keyDown}
         onBlur={onBlur}
@@ -103,7 +94,8 @@ export function SearchField({
         autoCapitalize="off"
         spellCheck={false}
         autoFocus
-        className={`h-full min-w-0 flex-1 bg-transparent px-1 font-serif ${compact ? "text-[15px]" : "text-search"} outline-0 placeholder:font-sans placeholder:text-[14px] placeholder:text-field-text-secondary`}
+        // The serif sits low in its line; the padding brings its letters to the middle.
+        className={`h-full min-w-0 flex-1 bg-transparent px-1 pb-1.5 font-serif outline-0 placeholder:font-sans placeholder:text-lead placeholder:text-field-text-secondary ${compact ? "text-index" : "text-search"}`}
       />
     </form>
   );

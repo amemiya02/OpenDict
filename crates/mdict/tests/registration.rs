@@ -1,7 +1,7 @@
 //! Files that need a registration code (`Encrypted="1"`): opened with the code and the
 //! e-mail (or device ID) it was issued to, refused without them or with wrong ones.
 
-use opendict_mdict::{Error, LazyMdx, Mdd, Mdx, Record, Registration};
+use opendict_mdict::{Error, Mdd, Mdx, Record, Registration};
 use opendict_mdict_fixture::{Compression, Identity, MddBuilder, MdxBuilder, Version};
 
 const EMAIL: &str = "reader@example.com";
@@ -59,7 +59,10 @@ fn opens_a_file_whose_key_index_is_encrypted_as_well() {
     let mdx = Mdx::open_registered(&path, &registration(EMAIL, CODE)).unwrap();
 
     assert_eq!(mdx.header().encrypted(), 3);
-    assert_eq!(mdx.headwords().collect::<Vec<_>>(), ["apple", "bank"]);
+    assert_eq!(
+        mdx.headwords().unwrap().collect::<Vec<_>>(),
+        ["apple", "bank"]
+    );
 }
 
 #[test]
@@ -93,7 +96,7 @@ fn uses_the_code_the_file_carries_when_only_the_email_is_given() {
     let (_dir, path) = write(&bytes, "sold.mdx");
 
     let mdx = Mdx::open_registered(&path, &Registration::without_code(EMAIL)).unwrap();
-    assert_eq!(mdx.headwords().count(), 2);
+    assert_eq!(mdx.headwords().unwrap().count(), 2);
 
     let (_dir, path) = write(&sold(Version::V2_0, Identity::Utf16).build(), "sold.mdx");
     assert!(matches!(
@@ -131,7 +134,7 @@ fn a_registration_does_not_stop_an_unencrypted_file_opening() {
     let (_dir, path) = write(&bytes, "free.mdx");
 
     let mdx = Mdx::open_registered(&path, &registration(EMAIL, CODE)).unwrap();
-    assert_eq!(mdx.headwords().count(), 1);
+    assert_eq!(mdx.headwords().unwrap().count(), 1);
 }
 
 #[test]
@@ -162,17 +165,17 @@ fn a_lazily_opened_file_needs_and_takes_the_registration_too() {
         let (_dir, path) = write(&sold(version, Identity::Utf16).build(), "sold.mdx");
 
         assert!(
-            matches!(LazyMdx::open(&path), Err(Error::Encrypted)),
+            matches!(Mdx::open(&path), Err(Error::Encrypted)),
             "{version:?}"
         );
         assert!(
             matches!(
-                LazyMdx::open_registered(&path, &registration(EMAIL, OTHER_CODE)),
+                Mdx::open_registered(&path, &registration(EMAIL, OTHER_CODE)),
                 Err(Error::WrongRegistration)
             ),
             "{version:?}"
         );
-        let mdx = LazyMdx::open_registered(&path, &registration(EMAIL, CODE)).unwrap();
+        let mdx = Mdx::open_registered(&path, &registration(EMAIL, CODE)).unwrap();
         let keys: Vec<(String, u64)> = mdx.keys().collect::<Result<_, _>>().unwrap();
         let headwords: Vec<&str> = keys.iter().map(|(headword, _)| headword.as_str()).collect();
         assert_eq!(headwords, ["apple", "bank"], "{version:?}");

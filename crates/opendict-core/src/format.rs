@@ -143,7 +143,7 @@ impl DictionaryFormat for MdictFormat {
     }
 
     fn open(&self, path: &Path) -> Result<Box<dyn DictionaryReader>, OpenError> {
-        let mdx = opendict_mdict::LazyMdx::open(path).map_err(open_error)?;
+        let mdx = opendict_mdict::Mdx::open(path).map_err(open_error)?;
         Ok(Box::new(MdictReader::new(mdx, path, None)))
     }
 
@@ -167,13 +167,13 @@ impl DictionaryFormat for MdictFormat {
                 .ok_or(OpenError::WrongRegistrationCode)?,
             None => opendict_mdict::Registration::without_code(&registration.email),
         };
-        let mdx = opendict_mdict::LazyMdx::open_registered(path, &unlock).map_err(open_error)?;
+        let mdx = opendict_mdict::Mdx::open_registered(path, &unlock).map_err(open_error)?;
         Ok(Box::new(MdictReader::new(mdx, path, Some(&unlock))))
     }
 }
 
 struct MdictReader {
-    mdx: opendict_mdict::LazyMdx,
+    mdx: opendict_mdict::Mdx,
     /// `name.mdd`, `name.1.mdd`, `name.2.mdd`, … in that order.
     resource_files: Vec<opendict_mdict::Mdd>,
     /// The folder the MDX is in; loose files there may belong to the Dictionary.
@@ -200,7 +200,7 @@ impl MdictReader {
     /// The reader for the MDX at `path`, with its MDD files; those of a Dictionary that
     /// needs a registration code open with the same registration.
     fn new(
-        mdx: opendict_mdict::LazyMdx,
+        mdx: opendict_mdict::Mdx,
         path: &Path,
         registration: Option<&opendict_mdict::Registration>,
     ) -> MdictReader {

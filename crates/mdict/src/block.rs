@@ -1,8 +1,6 @@
 //! Compressed blocks: `[type: u32 LE][adler32 of the decompressed data, u32 BE][payload]`.
 
-use std::io::Read;
-
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress};
 use ripemd::{Digest, Ripemd128};
 
 use crate::bytes::adler32;
@@ -26,10 +24,10 @@ pub(crate) fn decompress(block: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let data = match kind {
         0 => payload.to_vec(),
         2 => {
-            let mut data = Vec::with_capacity(expected_len);
-            ZlibDecoder::new(payload)
-                .take(expected_len as u64 + 1)
-                .read_to_end(&mut data)
+            // In one go, into a buffer with room for one byte more than there should be.
+            let mut data = Vec::with_capacity(expected_len + 1);
+            Decompress::new(true)
+                .decompress_vec(payload, &mut data, FlushDecompress::Finish)
                 .map_err(|_| Error::Corrupt("a zlib block does not decompress"))?;
             data
         }

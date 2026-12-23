@@ -21,6 +21,9 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    // One jsdom per worker rather than per file, each file still in a context of its own:
+    // making jsdom took most of the suite's time.
+    pool: "vmThreads",
     setupFiles: ["./src/test/setup.ts"],
   },
 });

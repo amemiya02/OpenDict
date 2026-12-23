@@ -4,7 +4,30 @@
 use opendict_core::pronunciation;
 
 fn said(html: &str) -> Option<String> {
-    pronunciation(html)
+    pronunciation("serif", html)
+}
+
+#[test]
+fn passes_over_the_pinyin_of_an_example_or_a_translation() {
+    // The shape a Japanese-Chinese Dictionary gives its examples.
+    let entry = r#"<h3>かける</h3><p>例<span class="pinyin">gōngsī miànlín pòchǎn</span></p>"#;
+    assert_eq!(pronunciation("かける", entry), None);
+    assert_eq!(pronunciation("掛ける", entry), None);
+    assert_eq!(pronunciation("破产", entry), None, "six syllables for two");
+    let both = format!(r#"{entry}<span class="hatsuon">カケ\ル</span>"#);
+    assert_eq!(pronunciation("かける", &both), Some("カケ\\ル".to_owned()));
+}
+
+#[test]
+fn an_entry_that_opens_the_japanese_way_is_no_chinese_word() {
+    let entry = r#"<h3>ねこ【猫】</h3><p>猫<span class="pinyin">māo</span></p>"#;
+    assert_eq!(pronunciation("猫", entry), Some("ねこ".to_owned()));
+}
+
+#[test]
+fn keeps_the_pinyin_of_a_word_in_han_characters() {
+    let entry = r#"<span class="pinyin">pò chǎn</span>"#;
+    assert_eq!(pronunciation("破产", entry), Some("pò chǎn".to_owned()));
 }
 
 #[test]

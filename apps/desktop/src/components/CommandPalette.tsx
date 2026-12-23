@@ -1,33 +1,50 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type SyntheticEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { useI18n } from "../i18n";
 import { shortcutOf } from "../lib/keymap";
+import { composing } from "../lib/text";
+import { Hint, Icon } from "./kit";
 
 /** One action the palette offers. */
 export interface Command {
+  /** Tells it from the others, whatever the interface language. */
+  id: string;
   label: string;
   /** Its keyboard shortcut, as the interface shows it. */
-  hint?: string;
+  keys?: string;
   /** For a choice among several (Group, theme, language): whether it is the current one. */
   checked?: boolean;
   run: () => void;
 }
 
-/** An IME is composing: its keys and its text are not the reader's yet. */
-function composing(event: SyntheticEvent) {
-  const native = event.nativeEvent as Partial<globalThis.KeyboardEvent>;
-  return Boolean(native.isComposing) || native.keyCode === 229;
+/**
+ * The commands that have every word of `needle` in their label, those with the words at
+ * the start of the label or of a word in it first, and otherwise in the order given.
+ */
+export function matching(commands: Command[], needle: string): Command[] {
+  const words = needle.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return commands;
+  return commands
+    .flatMap((command) => {
+      const label = command.label.toLowerCase();
+      let rank = 0;
+      for (const word of words) {
+        const at = label.indexOf(word);
+        if (at < 0) return [];
+        if (at > 0) rank += label.includes(` ${word}`) ? 1 : 2;
+      }
+      return [{ command, rank }];
+    })
+    .sort((a, b) => a.rank - b.rank)
+    .map(({ command }) => command);
 }
 
 /**
- * The command palette (DESIGN.md): a 560px sheet of India Paper over a dimmed window, the
- * input over a double rule and the commands as 30px rows, each with its shortcut at the
- * right. A vermilion check marks the current Group, theme and interface language.
- * Typing narrows the list, ↑ and ↓ move, Enter runs; Esc or a click outside closes. An IME
- * composition never runs a command. `commands` gives the actions as things stand at each
- * render. Mounted while open; `onClose` once it has closed (the focus is back where it
- * was), then the chosen command runs.
+ * The command palette: every command as a row with its shortcut, over a dimmed window.
+ * Typing narrows the list, ↑ and ↓ move, Enter runs; Esc or a click outside closes. When
+ * no command matches, what was typed is offered for a Lookup. Mounted while open;
+ * `onClose` once it has closed (the focus is back where it was), then the command runs.
  */
-export function CommandPalette({ commands, onClose }: { commands: () => Command[]; onClose: () => void }) {
+export function CommandPalette({ commands, onLookUp, onClose }: { commands: Command[]; onLookUp: (text: string) => void; onClose: () => void }) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const list = useRef<HTMLUListElement>(null);
@@ -42,9 +59,10 @@ export function CommandPalette({ commands, onClose }: { commands: () => Command[
    */
   const finish = useRef<(command?: Command) => void>(() => {});
 
-  const wanted = needle.trim().toLowerCase();
-  const shown = commands().filter((command) => command.label.toLowerCase().includes(wanted));
-  const current = Math.min(selected, Math.max(0, shown.length - 1));
+  const text = needle.trim();
+  const found = matching(commands, text);
+  const shown: Command[] = found.length > 0 || text === "" ? found : [{ id: "look-up", label: t.lookUpText(text), run: () => onLookUp(text) }];
+  const current = Math.min(selected, shown.length - 1);
   const optionId = (index: number) => `${ids}-${index}`;
 
   useEffect(() => {
@@ -93,25 +111,21 @@ export function CommandPalette({ commands, onClose }: { commands: () => Command[
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
   }, [current, needle]);
 
-  function run(index: number) {
-    const command = shown[index];
-    if (command) finish.current(command);
-  }
-
   function keyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (composing(event)) {
       if (event.key === "Enter") event.preventDefault();
       return;
     }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      if (shown.length === 0) return;
-      const by = event.key === "ArrowDown" ? 1 : -1;
-      setSelected((current + by + shown.length) % shown.length);
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      run(current);
-    }
+    const to = {
+      ArrowDown: (current + 1) % shown.length,
+      ArrowUp: (current - 1 + shown.length) % shown.length,
+      PageDown: Math.min(current + 10, shown.length - 1),
+      PageUp: Math.max(current - 10, 0),
+    }[event.key];
+    if (to !== undefined) setSelected(to);
+    else if (event.key === "Enter") finish.current(shown[current]);
+    else return;
+    event.preventDefault();
   }
 
   return (
@@ -120,12 +134,11 @@ export function CommandPalette({ commands, onClose }: { commands: () => Command[
       aria-label={t.commandPalette}
       // The window's shortcuts wait while the palette is open; zoom still works.
       onKeyDown={(event) => {
-        const shortcut = shortcutOf(event.nativeEvent);
-        if (!shortcut?.kind.startsWith("zoom")) event.stopPropagation();
+        if (!shortcutOf(event.nativeEvent)?.kind.startsWith("zoom")) event.stopPropagation();
       }}
-      className="mx-auto mt-[11vh] mb-auto max-h-[min(520px,76vh)] w-[min(560px,calc(100vw-32px))] flex-col overflow-hidden rounded-sharp border border-rule bg-paper p-0 text-body text-text open:flex backdrop:bg-[rgb(8_10_14/.42)] motion-safe:open:animate-drop"
+      className="mx-auto mt-[11vh] mb-auto max-h-[min(520px,76vh)] w-[min(560px,calc(100vw-32px))] flex-col overflow-hidden rounded-sharp border border-rule bg-paper p-0 text-body text-text open:flex backdrop:bg-dim motion-safe:open:animate-drop"
     >
-      <div className="flex items-center gap-sm border-b-[3px] border-double border-rule pr-2.5 pl-lg">
+      <div className="flex items-center gap-sm border-b-3 border-double border-rule pr-2.5 pl-lg">
         <input
           type="text"
           role="combobox"
@@ -133,7 +146,7 @@ export function CommandPalette({ commands, onClose }: { commands: () => Command[
           aria-controls={`${ids}-list`}
           aria-expanded="true"
           aria-autocomplete="list"
-          aria-activedescendant={shown.length > 0 ? optionId(current) : undefined}
+          aria-activedescendant={optionId(current)}
           placeholder={t.typeCommand}
           value={needle}
           onChange={(event) => {
@@ -144,15 +157,10 @@ export function CommandPalette({ commands, onClose }: { commands: () => Command[
           autoComplete="off"
           spellCheck={false}
           autoFocus
-          className="h-[46px] min-w-0 flex-1 bg-transparent text-[15px] outline-0 placeholder:text-text-secondary"
+          className="h-11 min-w-0 flex-1 bg-transparent text-index outline-0 placeholder:text-text-secondary"
         />
-        <button
-          type="button"
-          aria-label={t.close}
-          onClick={() => finish.current()}
-          className="flex h-6 items-center rounded-sharp px-1 text-[12px] text-text-secondary hover:bg-shade hover:text-text"
-        >
-          <kbd className="rounded-sharp border border-hair px-[5px] font-sans text-[11px] leading-4">Esc</kbd>
+        <button type="button" aria-label={t.close} onClick={() => finish.current()} className="flex h-6 items-center rounded-sharp px-1 text-text-secondary hover:bg-shade hover:text-text">
+          <Hint boxed keys="Esc" />
         </button>
       </div>
       <ul
@@ -162,37 +170,27 @@ export function CommandPalette({ commands, onClose }: { commands: () => Command[
         aria-label={t.commandPalette}
         // Keep the focus in the input while a row is clicked.
         onMouseDown={(event) => event.preventDefault()}
-        className="overflow-y-auto py-xs [scrollbar-color:var(--hairline)_transparent]"
+        className="overflow-y-auto py-xs"
       >
-        {shown.length === 0 ? (
-          <li className="flex min-h-[30px] items-center pr-3.5 pl-[34px] text-text-secondary">{t.noMatchingCommand}</li>
-        ) : (
-          shown.map((command, index) => (
-            <li
-              key={command.label}
-              id={optionId(index)}
-              role="option"
-              aria-selected={index === current}
-              aria-checked={command.checked}
-              onClick={() => run(index)}
-              className="flex min-h-[30px] items-center gap-sm py-[3px] pr-3.5 pl-2.5 hover:bg-[color-mix(in_srgb,var(--paper-shade)_55%,transparent)] aria-selected:bg-shade aria-selected:font-bold"
-            >
-              <span className="grid size-4 flex-none place-items-center text-here" aria-hidden="true">
-                {command.checked ? (
-                  <svg className="size-4 fill-none stroke-current stroke-[1.6]" viewBox="0 0 16 16">
-                    <path d="M3.5 8.5l3 3 6-7" />
-                  </svg>
-                ) : null}
+        {shown.map((command, index) => (
+          <li
+            key={command.id}
+            id={optionId(index)}
+            role="option"
+            aria-selected={index === current}
+            aria-checked={command.checked}
+            onClick={() => finish.current(command)}
+            className="flex min-h-7.5 items-center gap-sm py-0.75 pr-3.5 pl-2.5 hover:bg-hover aria-selected:bg-shade aria-selected:font-bold"
+          >
+            <span className="size-4 flex-none text-here">{command.checked ? <Icon name="check" /> : null}</span>
+            <span className="min-w-0 truncate">{command.label}</span>
+            {command.keys ? (
+              <span className="ml-auto text-text-secondary">
+                <Hint boxed keys={command.keys} />
               </span>
-              <span data-label="">{command.label}</span>
-              {command.hint ? (
-                <kbd className="ml-auto rounded-sharp border border-hair px-[5px] font-sans text-[11px] leading-4 font-normal whitespace-nowrap text-text-secondary">
-                  {command.hint}
-                </kbd>
-              ) : null}
-            </li>
-          ))
-        )}
+            ) : null}
+          </li>
+        ))}
       </ul>
     </dialog>
   );

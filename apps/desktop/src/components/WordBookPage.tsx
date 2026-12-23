@@ -1,284 +1,199 @@
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import type { ExportFormat, SavedWord, WordBook, WordBooks } from "../lib/ipc";
-import { MOD } from "../lib/platform";
-import { OutlineButton } from "./LibraryPage";
+import { EXPORT_FORMATS, exportWordBook, type ExportFormat, type SavedWord, type WordBooks, type WordBooksChange } from "../lib/ipc";
+import { hintOf } from "../lib/keymap";
+import { useMessages } from "../lib/messages";
+import { composing, languageOf } from "../lib/text";
+import { Button, IconButton, Lead, Meta, NameForm, PageHead, Tabs } from "./kit";
 
-/** Kana mark a headword as Japanese, so it is set in the Japanese serif. */
-const KANA = /[぀-ヿ]/;
-
-export interface WordBookActions {
-  choose: (id: number) => void;
-  create: (name: string) => void;
-  rename: (id: number, name: string) => void;
-  delete: (id: number) => void;
-  removeWord: (id: number, headword: string) => void;
-  setNote: (id: number, headword: string, note: string) => void;
-  export: (id: number, format: ExportFormat) => void;
-  lookUp: (headword: string) => void;
+/** Exports a Word Book where the reader says, and says where that was. */
+export function useExport() {
+  const { t } = useI18n();
+  const { attempt, say } = useMessages();
+  return async (id: number, format: ExportFormat) => {
+    const file = await attempt(exportWordBook(id, format));
+    if (file) say({ text: t.exported(file) });
+  };
 }
 
-/**
- * The Word Book view: the chosen Word Book's name over a double rule, the controls for
- * choosing, making, renaming, deleting and exporting Word Books, then its words with
- * their notes. Set like the Library view: rules and hairlines, no boxes.
- */
+/** The Word Books: a tab for each (the chosen one is the one words are saved to) and its words with their notes. */
 export function WordBookPage({
   wordBooks,
-  busy,
-  notice,
-  actions,
+  change,
+  onLookUp,
 }: {
   wordBooks: WordBooks;
-  busy: boolean;
-  notice: string | null;
-  actions: WordBookActions;
+  change: (change: WordBooksChange, news?: string) => Promise<WordBooks | null>;
+  onLookUp: (headword: string) => void;
 }) {
-  const { t } = useI18n();
-  const book = wordBooks.books.find((b) => b.id === wordBooks.current) ?? null;
-  /** Which name form is open: a new Word Book, or renaming the chosen one. */
+  const { t, locale } = useI18n();
+  const exportBook = useExport();
   const [naming, setNaming] = useState<"new" | "rename" | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const chooser = useId();
+  const when = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "medium" }), [locale]);
+  const { books, current } = wordBooks;
+  const book = books.find((b) => b.id === current) ?? null;
 
   return (
-    <article aria-busy={busy}>
-      <header className="flex flex-wrap items-baseline gap-x-md gap-y-xs border-b-[3px] border-double border-rule pb-2.5">
-        <h1 tabIndex={-1} className="-ml-3.5 font-serif text-display font-bold [overflow-wrap:anywhere] outline-0">
-          【{book ? book.name : t.wordBook}】
-        </h1>
-        {book ? <span className="text-[12px] text-text-secondary">{t.wordCount(book.words.length)}</span> : null}
-      </header>
+    <article>
+      <PageHead
+        title={book?.name ?? t.wordBook}
+        actions={
+          book
+            ? EXPORT_FORMATS.map((format) => (
+                <Button key={format} disabled={book.words.length === 0} onClick={() => void exportBook(book.id, format)}>
+                  {t.exportAs(format.toUpperCase())}
+                </Button>
+              ))
+            : null
+        }
+      >
+        {book ? <Meta>{t.wordCount(book.words.length)}</Meta> : null}
+      </PageHead>
 
-      <div className="flex flex-wrap items-center gap-1.5 pt-3.5">
-        {wordBooks.books.length > 0 && book ? (
-          <label htmlFor={chooser} className="flex items-center gap-1.5 text-label text-text-secondary">
-            {t.chooseWordBook}
-            <select
-              id={chooser}
-              value={book.id}
-              disabled={busy}
-              onChange={(event) => actions.choose(Number(event.target.value))}
-              className="h-7 max-w-[240px] rounded-sharp border border-rule bg-paper px-1.5 text-body text-text"
-            >
-              {wordBooks.books.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}
-                </option>
-              ))}
-            </select>
-          </label>
+      <div className="pt-lg">
+        <Tabs
+          label={t.savingTo}
+          tabs={books.map((b) => ({ key: b.id, name: b.name, count: b.words.length }))}
+          current={current}
+          onChoose={(id) => {
+            setNaming(null);
+            if (id !== null && id !== current) void change({ kind: "choose", id });
+          }}
+        >
+          <Button quiet onClick={() => setNaming("new")}>
+            {t.newWordBook}
+          </Button>
+          {book ? (
+            <span className="ml-auto flex">
+              <Button quiet onClick={() => setNaming("rename")}>
+                {t.rename}
+              </Button>
+              <Button quiet onClick={() => void change({ kind: "delete", id: book.id }, t.wordBookDeleted(book.name, book.words.length))}>
+                {t.delete}
+              </Button>
+            </span>
+          ) : null}
+        </Tabs>
+        {naming ? (
+          <NameForm
+            key={naming}
+            label={t.wordBookName}
+            initial={naming === "rename" ? book?.name : ""}
+            submit={naming === "rename" ? t.save : t.create}
+            onSubmit={(name) => {
+              setNaming(null);
+              void change(naming === "rename" && book ? { kind: "rename", id: book.id, name } : { kind: "create", name });
+            }}
+            onCancel={() => setNaming(null)}
+          />
         ) : null}
-        <OutlineButton onClick={() => setNaming("new")} disabled={busy}>
-          {t.newWordBook}
-        </OutlineButton>
-        {book ? (
-          <>
-            <OutlineButton onClick={() => setNaming("rename")} disabled={busy}>
-              {t.renameWordBook}
-            </OutlineButton>
-            <OutlineButton onClick={() => setDeleting(true)} disabled={busy}>
-              {t.deleteWordBook}
-            </OutlineButton>
-            <OutlineButton onClick={() => actions.export(book.id, "csv")} disabled={busy}>
-              {t.exportCsv}
-            </OutlineButton>
-            <OutlineButton onClick={() => actions.export(book.id, "tsv")} disabled={busy}>
-              {t.exportTsv}
-            </OutlineButton>
-          </>
-        ) : null}
-        <span role="status" className="min-w-0 text-label [overflow-wrap:anywhere] text-text-secondary">
-          {notice}
-        </span>
       </div>
 
-      {naming ? (
-        <NameForm
-          key={naming}
-          initial={naming === "rename" && book ? book.name : ""}
-          busy={busy}
-          onSave={(name) => {
-            setNaming(null);
-            if (naming === "rename" && book) actions.rename(book.id, name);
-            else actions.create(name);
-          }}
-          onCancel={() => setNaming(null)}
-        />
-      ) : null}
-
-      {deleting && book ? (
-        <div className="flex max-w-[860px] flex-wrap items-center gap-1.5 border-b border-hair py-2">
-          <span className="mr-auto">{t.deleteWordBookQuestion(book.name, book.words.length)}</span>
-          <OutlineButton onClick={() => setDeleting(false)}>{t.deleteWordBookKeep}</OutlineButton>
-          <OutlineButton
-            onClick={() => {
-              setDeleting(false);
-              actions.delete(book.id);
-            }}
-          >
-            {t.deleteWordBookConfirm}
-          </OutlineButton>
-        </div>
-      ) : null}
-
-      {book ? (
-        book.words.length > 0 ? (
-          <WordTable book={book} busy={busy} actions={actions} />
-        ) : (
-          <Lead>{t.emptyWordBook(MOD)}</Lead>
-        )
+      {book && book.words.length > 0 ? (
+        <ul aria-label={book.name}>
+          {book.words.map((word) => (
+            <WordRow
+              key={`${book.id} ${word.headword}`}
+              word={word}
+              added={when.format(word.added)}
+              onLookUp={() => onLookUp(word.headword)}
+              onNote={async (note) => (await change({ kind: "setNote", id: book.id, headword: word.headword, note }, t.noteKept(word.headword))) !== null}
+              onRemove={() => void change({ kind: "remove", id: book.id, headword: word.headword }, t.removedFrom(word.headword, book.name))}
+            />
+          ))}
+        </ul>
       ) : (
-        <Lead>
-          {t.noWordBooks} {t.noWordBooksHow(MOD)}
-        </Lead>
+        <Lead quiet>{book ? t.emptyWordBook(hintOf("save")) : t.noWordBooks(hintOf("save"))}</Lead>
       )}
     </article>
   );
 }
 
-/** The name of a new Word Book, or a new name for the chosen one. */
-function NameForm({
-  initial,
-  busy,
-  onSave,
-  onCancel,
-}: {
-  initial: string;
-  busy: boolean;
-  onSave: (name: string) => void;
-  onCancel: () => void;
-}) {
-  const { t } = useI18n();
-  const [name, setName] = useState(initial);
+/**
+ * A word's note while the reader writes it. The draft is kept when they leave the field or
+ * the page goes away under it, and stays in the field until it has been: one that could
+ * not be kept is still there to try again.
+ */
+function useNote(word: SavedWord, keep: (note: string) => Promise<boolean>) {
+  const kept = word.note ?? "";
+  const [draft, setDraft] = useState<string | null>(null);
+  /** The change still on its way to be kept, the latest if there are several. */
+  const sending = useRef<{ note: string } | null>(null);
 
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (name.trim()) onSave(name.trim());
+  function save() {
+    if (draft === null) return;
+    // As it was typed: the reader may only have gone to copy the word that follows a space.
+    const note = draft.trim() === "" ? "" : draft;
+    if (sending.current ? note === sending.current.note : note === kept) {
+      if (!sending.current) setDraft(null);
+      return;
+    }
+    const sent = { note };
+    sending.current = sent;
+    void keep(note).then((done) => {
+      if (sending.current === sent) sending.current = null;
+      if (done) setDraft((now) => (now === draft ? null : now));
+    });
   }
+  const leave = useEffectEvent(save);
+  useEffect(() => () => leave(), []);
 
-  return (
-    <form onSubmit={submit} className="flex max-w-[860px] flex-wrap items-end gap-1.5 border-b border-hair py-2">
-      <label className="flex flex-col gap-0.5 text-label text-text-secondary">
-        {t.wordBookName}
-        <input
-          autoFocus
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") onCancel();
-          }}
-          className="h-7 w-[280px] min-w-0 rounded-sharp border border-hair bg-transparent px-2 font-serif text-[15px] text-text focus-visible:border-rule focus-visible:outline focus-visible:outline-1 focus-visible:outline-rule"
-        />
-      </label>
-      <button
-        type="submit"
-        disabled={busy || !name.trim()}
-        className="h-7 rounded-sharp border border-rule px-2.5 text-body text-text hover:bg-shade active:translate-y-px disabled:opacity-50"
-      >
-        {t.saveName}
-      </button>
-      <OutlineButton onClick={onCancel}>{t.cancel}</OutlineButton>
-    </form>
-  );
-}
-
-function WordTable({ book, busy, actions }: { book: WordBook; busy: boolean; actions: WordBookActions }) {
-  const { t, locale } = useI18n();
-  const head = "h-7 border-b border-rule pr-2.5 text-left text-label font-normal whitespace-nowrap text-text-secondary";
-  const when = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
-  return (
-    <table className="mt-3.5 w-full max-w-[860px] border-collapse">
-      <thead>
-        <tr>
-          <th scope="col" className={head}>
-            {t.columnHeadword}
-          </th>
-          <th scope="col" className={`${head} w-full`}>
-            {t.columnNote}
-          </th>
-          <th scope="col" className={head}>
-            {t.columnDictionary}
-          </th>
-          <th scope="col" className={head}>
-            {t.columnAdded}
-          </th>
-          <th scope="col" className={head}>
-            <span className="sr-only">{t.remove}</span>
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        {book.words.map((word) => (
-          <WordRow key={word.headword} book={book} word={word} busy={busy} actions={actions} when={when} />
-        ))}
-      </tbody>
-    </table>
-  );
+  return { note: draft ?? kept, changed: draft !== null && draft !== kept, write: setDraft, save, drop: () => setDraft(null) };
 }
 
 function WordRow({
-  book,
   word,
-  busy,
-  actions,
-  when,
+  added,
+  onLookUp,
+  onNote,
+  onRemove,
 }: {
-  book: WordBook;
   word: SavedWord;
-  busy: boolean;
-  actions: WordBookActions;
-  when: Intl.DateTimeFormat;
+  added: string;
+  onLookUp: () => void;
+  /** Keeps a note; whether it was. */
+  onNote: (note: string) => Promise<boolean>;
+  onRemove: () => void;
 }) {
   const { t } = useI18n();
-  const [note, setNote] = useState(word.note ?? "");
-  const cell = "border-b border-hair py-1 pr-2.5 align-middle";
-
-  function keep() {
-    if (note.trim() !== (word.note ?? "")) actions.setNote(book.id, word.headword, note);
-  }
-
+  const { note, changed, write, save, drop } = useNote(word, onNote);
   return (
-    <tr>
-      <th scope="row" className={`${cell} text-left font-normal whitespace-nowrap`}>
-        <button
-          type="button"
-          lang={KANA.test(word.headword) ? "ja" : undefined}
-          onClick={() => actions.lookUp(word.headword)}
-          className="rounded-sharp px-1 font-serif text-index hover:bg-shade"
-        >
-          {word.headword}
-        </button>
-      </th>
-      <td className={cell}>
-        <input
-          aria-label={t.noteFor(word.headword)}
-          value={note}
-          onChange={(event) => setNote(event.target.value)}
-          onBlur={keep}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") event.currentTarget.blur();
-          }}
-          className="h-6.5 w-full min-w-[160px] rounded-sharp border border-transparent bg-transparent px-1.5 text-body text-text hover:border-hair focus-visible:border-rule focus-visible:outline focus-visible:outline-1 focus-visible:outline-rule"
-        />
-      </td>
-      <td className={`${cell} text-[12px] whitespace-nowrap text-text-secondary`}>{word.dictionaryTitle}</td>
-      <td className={`${cell} text-label whitespace-nowrap text-text-secondary tabular-nums`}>{when.format(word.added)}</td>
-      <td className={`${cell} pr-0`}>
-        <button
-          type="button"
-          aria-label={t.removeWord(word.headword)}
-          disabled={busy}
-          onClick={() => actions.removeWord(book.id, word.headword)}
-          className="h-6.5 flex-none rounded-sharp px-2 text-[12px] whitespace-nowrap text-text-secondary hover:bg-shade hover:text-text disabled:opacity-50"
-        >
-          {t.remove}
-        </button>
-      </td>
-    </tr>
+    // Rows out of sight cost no layout: a Word Book may hold thousands.
+    <li className="flex min-h-line items-center gap-sm border-b border-hair [contain-intrinsic-size:auto_34px] [content-visibility:auto] hover:bg-hover">
+      <button
+        type="button"
+        lang={languageOf(word.headword)}
+        onClick={onLookUp}
+        className="w-45 flex-none truncate rounded-sharp px-1 text-left font-serif text-index hover:bg-shade max-wide:w-32"
+      >
+        {word.headword}
+      </button>
+      {/* As tall as its note, in webviews that know field-sizing; a line of its own in others. */}
+      <textarea
+        rows={1}
+        aria-label={t.noteFor(word.headword)}
+        placeholder={t.addNote}
+        value={note}
+        // A note is one paragraph: Enter keeps it, and pasted lines run on.
+        onChange={(event) => write(event.target.value.replace(/\s*\n\s*/g, " "))}
+        onBlur={save}
+        onKeyDown={(event) => {
+          if (composing(event)) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          } else if (event.key === "Escape" && changed) {
+            event.preventDefault();
+            drop();
+          }
+        }}
+        className="my-0.75 min-h-row min-w-0 flex-1 resize-none rounded-sharp border border-transparent bg-transparent px-1.5 py-0.75 text-text field-sizing-content placeholder:text-transparent hover:border-field-rule hover:placeholder:text-text-secondary focus-visible:border-rule focus-visible:outline-1 focus-visible:placeholder:text-text-secondary"
+      />
+      <span className="w-40 flex-none truncate text-note text-text-secondary max-wide:hidden" title={word.dictionaryTitle}>
+        {word.dictionaryTitle}
+      </span>
+      <span className="w-24 flex-none text-right text-label text-text-secondary tabular-nums max-narrow:hidden">{added}</span>
+      <IconButton icon="close" label={t.removeWord(word.headword)} onClick={onRemove} />
+    </li>
   );
-}
-
-function Lead({ children }: { children: ReactNode }) {
-  return <p className="max-w-[860px] py-lg text-[14px] text-text-secondary">{children}</p>;
 }

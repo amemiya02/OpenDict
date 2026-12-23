@@ -1,16 +1,19 @@
 //! Local benchmark against real Dictionaries: index build time, start-up with stored
-//! indexes, Lookup latency and headword-index (prefix) latency.
+//! indexes, Lookup latency and the headword column's latency.
 //!
 //! ```text
 //! OPENDICT_TEST_DICTS=<folder of .mdx files> cargo run --release -p opendict-core --example benchmark
 //! ```
+//!
+//! Set `OPENDICT_BENCH_DATA` to a folder to keep the indexes there between runs, so a
+//! second run measures Lookup without building them again.
 //!
 //! Prints counts and timings only, never Dictionary content. See `docs/benchmarks.md`.
 
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
-use opendict_core::{IndexState, Library, Start};
+use opendict_core::{IndexState, Library};
 
 /// Where in the index the sampled headwords start: Latin, kana and kanji.
 const SAMPLE_KEYS: &[&str] = &[
@@ -18,13 +21,42 @@ const SAMPLE_KEYS: &[&str] = &[
     "人", "大", "生",
 ];
 
+/// Words typed letter by letter, as the headword column is asked while the reader types.
+const TYPED: &[&str] = &[
+    "understanding",
+    "serendipity",
+    "running",
+    "たべる",
+    "ことば",
+    "中国語",
+];
+
+/// Misspelt queries: nothing starts with them, so close spellings are looked for.
+const MISSPELT: &[&str] = &[
+    "recieve",
+    "acommodate",
+    "definately",
+    "seperately",
+    "qwertyuiop",
+    "たべろん",
+    "こもれびび",
+    "zzxxqq",
+];
+
+/// Patterns, with and without letters before the first wildcard.
+const PATTERNS: &[&str] = &[
+    "*ation", "*ology", "s?rif", "un*able", "*zzq*", "?a?e", "*食べ*", "*qx",
+];
+
 fn main() {
     let Some(folder) = std::env::var_os("OPENDICT_TEST_DICTS") else {
         eprintln!("Set OPENDICT_TEST_DICTS to a folder of MDict files.");
         std::process::exit(2);
     };
-    let data = tempfile::tempdir().expect("a temporary data directory");
-    let file = data.path().join("library.json");
+    let temporary = tempfile::tempdir().expect("a temporary data directory");
+    let data = std::env::var_os("OPENDICT_BENCH_DATA")
+        .map_or_else(|| temporary.path().to_owned(), std::path::PathBuf::from);
+    let file = data.join("library.json");
 
     // First start: scan (opening every Dictionary lazily), then build every index.
     let started = Instant::now();
@@ -57,7 +89,7 @@ fn main() {
         .dictionaries()
         .filter(|d| matches!(d.index, IndexState::Failed(_)))
         .count();
-    let stored: u64 = std::fs::read_dir(data.path().join("indexes"))
+    let stored: u64 = std::fs::read_dir(data.join("indexes"))
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok()?.metadata().ok())
@@ -77,7 +109,7 @@ fn main() {
 
     // Later start: the stored indexes are reused.
     let started = Instant::now();
-    let library = Library::load(&file).expect("load again");
+    let mut library = Library::load(&file).expect("load again");
     let restart = started.elapsed();
     let pending = library.index_jobs().len();
     println!(
@@ -85,50 +117,56 @@ fn main() {
         restart.as_millis()
     );
 
-    // Lookup: headwords sampled from every Dictionary's index.
+    // Lookup: headwords sampled from every Dictionary, each asked as a Group of its own.
+    let ids: Vec<String> = library.dictionaries().map(|d| d.id.clone()).collect();
     let mut sample = Vec::new();
-    for dictionary in library.dictionaries() {
-        let Some(index) = library.index_of(&dictionary.id) else {
-            continue;
-        };
+    for id in ids {
+        let group = library.create_group("benchmark").expect("a Group");
+        library.set_in_group(&group, &[id], true).expect("a member");
+        library.set_current_group(Some(&group)).expect("chosen");
         for key in SAMPLE_KEYS {
-            if let Ok(found) = index.headwords(Start::AtKey(key), 2) {
-                sample.extend(found.into_iter().map(|h| h.headword));
-            }
+            let found = library.suggest(key, 2).items;
+            sample.extend(found.into_iter().map(|item| item.headword));
         }
+        library.delete_group(&group).expect("deleted");
     }
     let mut times = Vec::new();
-    let mut answers = 0;
+    let (mut entries, mut failures) = (0, 0);
     for headword in &sample {
         let one = Instant::now();
-        let found = library.look_up(headword).unwrap_or_default();
-        answers += found.len();
+        let answers = library.look_up(headword);
         times.push(one.elapsed());
-        if std::env::var_os("BENCH_DEBUG").is_some() && one.elapsed().as_millis() > 100 {
-            let bytes: usize = found.iter().map(|e| e.html.len()).sum();
-            eprintln!(
-                "slow {} ms: {} entries, {} bytes",
-                one.elapsed().as_millis(),
-                found.len(),
-                bytes
-            );
-        }
+        entries += answers.entries.len();
+        failures += answers.failures.len();
     }
     report("look_up", &mut times);
-    println!("  {} lookups, {answers} entries", sample.len());
+    println!(
+        "  {} lookups, {entries} entries, {failures} failures",
+        sample.len()
+    );
 
-    // Headword index: one prefix query per sampled key across every Dictionary.
-    let mut times = Vec::new();
-    for key in SAMPLE_KEYS {
-        let one = Instant::now();
-        for dictionary in library.dictionaries() {
-            if let Some(index) = library.index_of(&dictionary.id) {
-                let _ = index.headwords(Start::AtKey(key), 50);
-            }
-        }
-        times.push(one.elapsed());
-    }
-    report("50 headwords from every dictionary", &mut times);
+    // The headword column, as the interface asks for it: 100 suggestions a time.
+    let suggest = |queries: &[String]| -> Vec<Duration> {
+        queries
+            .iter()
+            .map(|query| {
+                let one = Instant::now();
+                std::hint::black_box(library.suggest(query, 100));
+                one.elapsed()
+            })
+            .collect()
+    };
+    let typed: Vec<String> = TYPED
+        .iter()
+        .flat_map(|word| {
+            word.char_indices()
+                .map(|(at, c)| word[..at + c.len_utf8()].to_owned())
+        })
+        .collect();
+    report("suggest, typing", &mut suggest(&typed));
+    let owned = |queries: &[&str]| queries.iter().map(|q| (*q).to_owned()).collect::<Vec<_>>();
+    report("suggest, misspelt", &mut suggest(&owned(MISSPELT)));
+    report("suggest, pattern", &mut suggest(&owned(PATTERNS)));
 }
 
 fn report(what: &str, times: &mut [Duration]) {

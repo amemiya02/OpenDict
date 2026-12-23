@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use opendict_core::{Library, Move, Suggestion};
+use opendict_core::{Library, Suggestion};
 use opendict_mdict_fixture::MdxBuilder;
 
 fn put(folder: &Path, relative: &str, title: &str, headwords: &[&str]) {
@@ -40,7 +40,7 @@ fn id_of(library: &Library, title: &str) -> String {
 fn answering(library: &Library, headword: &str) -> Vec<String> {
     library
         .look_up(headword)
-        .unwrap()
+        .entries
         .into_iter()
         .map(|entry| entry.dictionary_title)
         .collect()
@@ -84,10 +84,10 @@ fn a_lookup_runs_against_the_current_group_in_its_own_order() {
     let mut library = abc(data.path(), folder.path());
     let reading = library.create_group("Close reading").unwrap();
     library
-        .set_in_group(&reading, &id_of(&library, "B"), true)
+        .set_in_group(&reading, &[id_of(&library, "B")], true)
         .unwrap();
     library
-        .set_in_group(&reading, &id_of(&library, "A"), true)
+        .set_in_group(&reading, &[id_of(&library, "A")], true)
         .unwrap();
 
     library.set_current_group(Some(&reading)).unwrap();
@@ -110,14 +110,18 @@ fn a_dictionary_belongs_to_several_groups_with_its_own_place_in_each() {
     let english = library.create_group("English").unwrap();
     let everything = library.create_group("Everything").unwrap();
     for id in [&a, &b] {
-        library.set_in_group(&english, id, true).unwrap();
+        library
+            .set_in_group(&english, std::slice::from_ref(id), true)
+            .unwrap();
     }
     for id in [&c, &b, &a] {
-        library.set_in_group(&everything, id, true).unwrap();
+        library
+            .set_in_group(&everything, std::slice::from_ref(id), true)
+            .unwrap();
     }
 
-    library.move_in_group(&english, &b, Move::Up).unwrap();
-    library.move_in_group(&everything, &b, Move::Down).unwrap();
+    library.place(Some(&english), &b, Some(&a)).unwrap();
+    library.place(Some(&everything), &b, None).unwrap();
 
     assert_eq!(member_titles(&library, &english), ["B", "A"]);
     assert_eq!(member_titles(&library, &everything), ["C", "A", "B"]);
@@ -128,24 +132,23 @@ fn a_dictionary_belongs_to_several_groups_with_its_own_place_in_each() {
 }
 
 #[test]
-fn moving_past_either_end_of_a_group_changes_nothing() {
+fn only_members_have_a_place_in_a_group() {
     let data = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
     let mut library = abc(data.path(), folder.path());
     let (a, b) = (id_of(&library, "A"), id_of(&library, "B"));
     let english = library.create_group("English").unwrap();
-    library.set_in_group(&english, &a, true).unwrap();
-    library.set_in_group(&english, &b, true).unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&a), true)
+        .unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&b), true)
+        .unwrap();
 
-    library.move_in_group(&english, &a, Move::Up).unwrap();
-    library.move_in_group(&english, &b, Move::Down).unwrap();
-
-    assert_eq!(member_titles(&library, &english), ["A", "B"]);
     let c = id_of(&library, "C");
-    assert!(
-        library.move_in_group(&english, &c, Move::Up).is_err(),
-        "C is not a member"
-    );
+    assert!(library.place(Some(&english), &c, Some(&a)).is_err());
+    assert!(library.place(Some(&english), &a, Some(&c)).is_err());
+    assert_eq!(member_titles(&library, &english), ["A", "B"]);
 }
 
 #[test]
@@ -155,12 +158,20 @@ fn a_dictionary_taken_out_of_the_current_group_no_longer_answers() {
     let mut library = abc(data.path(), folder.path());
     let (a, b) = (id_of(&library, "A"), id_of(&library, "B"));
     let english = library.create_group("English").unwrap();
-    library.set_in_group(&english, &a, true).unwrap();
-    library.set_in_group(&english, &b, true).unwrap();
-    library.set_in_group(&english, &b, true).unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&a), true)
+        .unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&b), true)
+        .unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&b), true)
+        .unwrap();
     library.set_current_group(Some(&english)).unwrap();
 
-    library.set_in_group(&english, &a, false).unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&a), false)
+        .unwrap();
 
     assert_eq!(member_titles(&library, &english), ["B"]);
     assert_eq!(answering(&library, "apple"), ["B"]);
@@ -173,11 +184,17 @@ fn a_disabled_dictionary_does_not_answer_in_any_group() {
     let mut library = abc(data.path(), folder.path());
     let (a, b) = (id_of(&library, "A"), id_of(&library, "B"));
     let english = library.create_group("English").unwrap();
-    library.set_in_group(&english, &a, true).unwrap();
-    library.set_in_group(&english, &b, true).unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&a), true)
+        .unwrap();
+    library
+        .set_in_group(&english, std::slice::from_ref(&b), true)
+        .unwrap();
     library.set_current_group(Some(&english)).unwrap();
 
-    library.set_enabled(&a, false).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&a), false)
+        .unwrap();
 
     assert_eq!(
         member_titles(&library, &english),
@@ -220,7 +237,7 @@ fn deleting_the_current_group_returns_lookups_to_the_whole_library() {
     let mut library = abc(data.path(), folder.path());
     let english = library.create_group("English").unwrap();
     library
-        .set_in_group(&english, &id_of(&library, "A"), true)
+        .set_in_group(&english, &[id_of(&library, "A")], true)
         .unwrap();
     library.set_current_group(Some(&english)).unwrap();
 
@@ -248,8 +265,12 @@ fn groups_and_the_current_group_are_remembered_between_starts() {
     let mut library = abc(data.path(), folder.path());
     let (b, c) = (id_of(&library, "B"), id_of(&library, "C"));
     let mixed = library.create_group("Mixed").unwrap();
-    library.set_in_group(&mixed, &c, true).unwrap();
-    library.set_in_group(&mixed, &b, true).unwrap();
+    library
+        .set_in_group(&mixed, std::slice::from_ref(&c), true)
+        .unwrap();
+    library
+        .set_in_group(&mixed, std::slice::from_ref(&b), true)
+        .unwrap();
     library.set_current_group(Some(&mixed)).unwrap();
     drop(library);
 
@@ -273,7 +294,9 @@ fn a_dictionary_missing_for_a_while_keeps_its_place_in_its_groups() {
     );
     let group = library.create_group("All three").unwrap();
     for id in [&c, &b, &a] {
-        library.set_in_group(&group, id, true).unwrap();
+        library
+            .set_in_group(&group, std::slice::from_ref(id), true)
+            .unwrap();
     }
     drop(library);
     let away = data.path().join("b.mdx.away");
@@ -281,12 +304,12 @@ fn a_dictionary_missing_for_a_while_keeps_its_place_in_its_groups() {
     let mut library = Library::load(&data.path().join("library.json")).unwrap();
 
     assert_eq!(member_titles(&library, &group), ["C", "A"]);
-    library.move_in_group(&group, &a, Move::Up).unwrap();
+    library.place(Some(&group), &a, Some(&c)).unwrap();
     drop(library);
     std::fs::rename(&away, folder.path().join("b.mdx")).unwrap();
     let library = Library::load(&data.path().join("library.json")).unwrap();
 
-    assert_eq!(member_titles(&library, &group), ["A", "B", "C"]);
+    assert_eq!(member_titles(&library, &group), ["A", "C", "B"]);
 }
 
 #[test]
@@ -296,7 +319,7 @@ fn suggestions_and_their_counts_follow_the_current_group() {
     let mut library = abc(data.path(), folder.path());
     let japanese = library.create_group("日本語").unwrap();
     library
-        .set_in_group(&japanese, &id_of(&library, "C"), true)
+        .set_in_group(&japanese, &[id_of(&library, "C")], true)
         .unwrap();
     let count = |items: &[Suggestion], headword: &str| {
         items
@@ -304,21 +327,18 @@ fn suggestions_and_their_counts_follow_the_current_group() {
             .find(|i| i.headword == headword)
             .map(|i| i.count)
     };
-    let everything = library.suggest("", 10).unwrap();
+    let everything = library.suggest("", 10);
     assert_eq!(count(&everything.items, "apple"), Some(3));
     assert_eq!(count(&everything.items, "banana"), Some(1));
 
     library.set_current_group(Some(&japanese)).unwrap();
 
-    let browsed = library.suggest("", 10).unwrap();
+    let browsed = library.suggest("", 10);
     let headwords: Vec<&str> = browsed.items.iter().map(|i| i.headword.as_str()).collect();
     assert_eq!(headwords, ["apple", "食べる"]);
     assert_eq!(count(&browsed.items, "apple"), Some(1));
-    assert!(library.suggest("banana", 10).unwrap().miss);
-    assert_eq!(
-        library.headwords_after("apple", 10).unwrap()[0].headword,
-        "食べる"
-    );
+    assert!(library.suggest("banana", 10).miss);
+    assert_eq!(library.suggest_after("", "apple", 10)[0].headword, "食べる");
 }
 
 #[test]
@@ -328,18 +348,15 @@ fn a_base_form_is_offered_only_when_the_current_group_has_it() {
     let mut library = abc(data.path(), folder.path());
     let japanese = library.create_group("日本語").unwrap();
     library
-        .set_in_group(&japanese, &id_of(&library, "C"), true)
+        .set_in_group(&japanese, &[id_of(&library, "C")], true)
         .unwrap();
-    let lemma = library.suggest("serendipities", 10).unwrap().lemma.unwrap();
+    let lemma = library.suggest("serendipities", 10).lemma.unwrap();
     assert_eq!(lemma.to, "serendipity");
 
     library.set_current_group(Some(&japanese)).unwrap();
 
-    assert_eq!(library.suggest("serendipities", 10).unwrap().lemma, None);
-    assert_eq!(
-        library.suggest("食べた", 10).unwrap().lemma.unwrap().to,
-        "食べる"
-    );
+    assert_eq!(library.suggest("serendipities", 10).lemma, None);
+    assert_eq!(library.suggest("食べた", 10).lemma.unwrap().to, "食べる");
 }
 
 #[test]
@@ -351,11 +368,11 @@ fn a_group_switch_keeps_the_word_when_the_new_group_has_it() {
     let japanese = library.create_group("日本語").unwrap();
     for title in ["A", "B"] {
         library
-            .set_in_group(&english, &id_of(&library, title), true)
+            .set_in_group(&english, &[id_of(&library, title)], true)
             .unwrap();
     }
     library
-        .set_in_group(&japanese, &id_of(&library, "C"), true)
+        .set_in_group(&japanese, &[id_of(&library, "C")], true)
         .unwrap();
     library.set_current_group(Some(&english)).unwrap();
     assert_eq!(answering(&library, "apple"), ["A", "B"]);
@@ -371,6 +388,23 @@ fn a_group_switch_keeps_the_word_when_the_new_group_has_it() {
 }
 
 #[test]
+fn a_miss_points_to_the_spelling_typed_if_another_group_has_it() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    put(folder.path(), "a.mdx", "A", &["March", "march"]);
+    let mut library = Library::load(&data.path().join("library.json")).unwrap();
+    library.add_folder(folder.path()).unwrap();
+    library.build_indexes();
+    let empty = library.create_group("Empty").unwrap();
+    library.set_current_group(Some(&empty)).unwrap();
+
+    for typed in ["march", "March"] {
+        assert_eq!(library.elsewhere(typed).unwrap().headword, typed);
+    }
+    assert_eq!(library.elsewhere("MARCH").unwrap().headword, "March");
+}
+
+#[test]
 fn a_miss_points_to_another_group_that_has_the_word() {
     let data = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
@@ -378,39 +412,33 @@ fn a_miss_points_to_another_group_that_has_the_word() {
     let english = library.create_group("English").unwrap();
     let japanese = library.create_group("日本語").unwrap();
     library
-        .set_in_group(&english, &id_of(&library, "A"), true)
+        .set_in_group(&english, &[id_of(&library, "A")], true)
         .unwrap();
     library
-        .set_in_group(&japanese, &id_of(&library, "C"), true)
+        .set_in_group(&japanese, &[id_of(&library, "C")], true)
         .unwrap();
     library.set_current_group(Some(&english)).unwrap();
-    assert!(library.suggest("食べる", 10).unwrap().miss);
+    assert!(library.suggest("食べる", 10).miss);
 
-    let found = library.elsewhere("食べる").unwrap().unwrap();
+    let found = library.elsewhere("食べる").unwrap();
     assert_eq!(found.group.as_deref(), Some(japanese.as_str()));
     assert_eq!(found.headword, "食べる");
     // An inflected form leads to its base form there.
-    assert_eq!(
-        library.elsewhere("食べた").unwrap().unwrap().headword,
-        "食べる"
-    );
+    assert_eq!(library.elsewhere("食べた").unwrap().headword, "食べる");
     // Only the whole Library has "banana": B is in no Group.
-    let banana = library.elsewhere("banana").unwrap().unwrap();
+    let banana = library.elsewhere("banana").unwrap();
     assert_eq!((banana.group, banana.headword.as_str()), (None, "banana"));
     // A headword that starts with it counts; a close spelling does not.
-    assert_eq!(
-        library.elsewhere("bana").unwrap().unwrap().headword,
-        "banana"
-    );
-    assert_eq!(library.elsewhere("bananna").unwrap(), None);
+    assert_eq!(library.elsewhere("bana").unwrap().headword, "banana");
+    assert_eq!(library.elsewhere("bananna"), None);
     // Nothing anywhere, a pattern, an empty query: nowhere to point to.
-    assert_eq!(library.elsewhere("zzzz").unwrap(), None);
-    assert_eq!(library.elsewhere("ban*").unwrap(), None);
-    assert_eq!(library.elsewhere("").unwrap(), None);
+    assert_eq!(library.elsewhere("zzzz"), None);
+    assert_eq!(library.elsewhere("ban*"), None);
+    assert_eq!(library.elsewhere(""), None);
 
     library.set_current_group(None).unwrap();
     assert_eq!(
-        library.elsewhere("banana").unwrap(),
+        library.elsewhere("banana"),
         None,
         "the whole Library is not elsewhere from itself"
     );

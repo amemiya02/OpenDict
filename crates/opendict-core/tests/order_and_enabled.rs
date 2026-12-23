@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use opendict_core::{Library, Move};
+use opendict_core::Library;
 use opendict_mdict_fixture::MdxBuilder;
 
 fn put(folder: &Path, relative: &str, title: &str) {
@@ -40,7 +40,7 @@ fn titles(library: &Library) -> Vec<String> {
 fn answering(library: &Library) -> Vec<String> {
     library
         .look_up("apple")
-        .unwrap()
+        .entries
         .into_iter()
         .map(|entry| entry.dictionary_title)
         .collect()
@@ -53,7 +53,9 @@ fn a_disabled_dictionary_stays_in_the_library_but_does_not_answer() {
     let mut library = abc(data.path(), folder.path());
 
     let b = id_of(&library, "B");
-    library.set_enabled(&b, false).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&b), false)
+        .unwrap();
 
     assert_eq!(titles(&library), ["A", "B", "C"]);
     assert!(!library.dictionaries().nth(1).unwrap().enabled);
@@ -66,10 +68,14 @@ fn enabled_state_is_remembered_between_starts() {
     let folder = tempfile::tempdir().unwrap();
     let mut library = abc(data.path(), folder.path());
     let b = id_of(&library, "B");
-    library.set_enabled(&b, false).unwrap();
-    library.set_enabled(&b, true).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&b), false)
+        .unwrap();
+    library.set_enabled(std::slice::from_ref(&b), true).unwrap();
     let c = id_of(&library, "C");
-    library.set_enabled(&c, false).unwrap();
+    library
+        .set_enabled(std::slice::from_ref(&c), false)
+        .unwrap();
     drop(library);
 
     let library = Library::load(&data.path().join("library.json")).unwrap();
@@ -83,27 +89,51 @@ fn moving_a_dictionary_changes_the_order_dictionaries_answer_in() {
     let folder = tempfile::tempdir().unwrap();
     let mut library = abc(data.path(), folder.path());
 
-    let c = id_of(&library, "C");
-    library.move_dictionary(&c, Move::Up).unwrap();
-    let a = id_of(&library, "A");
-    library.move_dictionary(&a, Move::Down).unwrap();
-
-    assert_eq!(titles(&library), ["C", "A", "B"]);
+    let [a, b, c] = ["A", "B", "C"].map(|title| id_of(&library, title));
+    library.place(None, &c, Some(&a)).unwrap();
     assert_eq!(answering(&library), ["C", "A", "B"]);
+    library.place(None, &a, None).unwrap();
+    assert_eq!(answering(&library), ["C", "B", "A"]);
+    library.place(None, &c, Some(&a)).unwrap();
+    assert_eq!(answering(&library), ["B", "C", "A"]);
+    library.place(None, &b, Some(&b)).unwrap();
+    assert_eq!(answering(&library), ["B", "C", "A"]);
+    assert_eq!(titles(&library), ["B", "C", "A"]);
 }
 
 #[test]
-fn moving_past_either_end_changes_nothing() {
+fn a_dictionary_on_a_missing_drive_keeps_its_place() {
     let data = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
     let mut library = abc(data.path(), folder.path());
+    let away = folder.path().join("b.away");
 
-    let a = id_of(&library, "A");
-    library.move_dictionary(&a, Move::Up).unwrap();
-    let c = id_of(&library, "C");
-    library.move_dictionary(&c, Move::Down).unwrap();
+    std::fs::rename(folder.path().join("b.mdx"), &away).unwrap();
+    library.rescan().unwrap();
+    assert_eq!(titles(&library), ["A", "C"]);
+    put(folder.path(), "0-first-by-name.mdx", "Newcomer");
+    library.rescan().unwrap();
+    std::fs::rename(&away, folder.path().join("b.mdx")).unwrap();
+    library.rescan().unwrap();
 
-    assert_eq!(titles(&library), ["A", "B", "C"]);
+    assert_eq!(titles(&library), ["A", "B", "C", "Newcomer"]);
+}
+
+#[test]
+fn several_dictionaries_are_disabled_at_once_and_the_last_change_can_be_undone() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let mut library = abc(data.path(), folder.path());
+    let ids = ["A", "C"].map(|title| id_of(&library, title));
+
+    library.set_enabled(&ids, false).unwrap();
+    assert_eq!(answering(&library), ["B"]);
+    library.undo().unwrap();
+    assert_eq!(answering(&library), ["A", "B", "C"]);
+    drop(library);
+
+    let library = Library::load(&data.path().join("library.json")).unwrap();
+    assert_eq!(answering(&library), ["A", "B", "C"], "the undo is kept");
 }
 
 #[test]
@@ -112,8 +142,9 @@ fn library_order_is_remembered_and_newcomers_join_at_the_end() {
     let folder = tempfile::tempdir().unwrap();
     let mut library = abc(data.path(), folder.path());
     let c = id_of(&library, "C");
-    library.move_dictionary(&c, Move::Up).unwrap();
-    library.move_dictionary(&c, Move::Up).unwrap();
+    library
+        .place(None, &c, Some(&id_of(&library, "A")))
+        .unwrap();
     drop(library);
 
     put(folder.path(), "0-first-by-name.mdx", "Newcomer");
@@ -128,6 +159,10 @@ fn an_unknown_key_is_an_error() {
     let folder = tempfile::tempdir().unwrap();
     let mut library = abc(data.path(), folder.path());
 
-    assert!(library.set_enabled("no-such-key", false).is_err());
-    assert!(library.move_dictionary("no-such-key", Move::Up).is_err());
+    assert!(
+        library
+            .set_enabled(&["no-such-key".to_owned()], false)
+            .is_err()
+    );
+    assert!(library.place(None, "no-such-key", None).is_err());
 }

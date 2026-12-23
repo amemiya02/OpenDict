@@ -2,13 +2,14 @@
 
 mod commands;
 mod entry_protocol;
+mod ipc;
 mod mini;
 mod state;
 mod window;
 
 use tauri::Manager;
 
-pub use state::{AppState, EntryView, LibraryView};
+use state::AppState;
 
 /// Environment variable naming one Library Folder to use instead of the reader's Library,
 /// kept in memory only (used by tests and development).
@@ -23,8 +24,8 @@ pub const DATA_DIR_ENV: &str = "OPENDICT_DATA_DIR";
 pub const EXPORT_DIR_ENV: &str = "OPENDICT_EXPORT_DIR";
 
 /// Environment variable naming the folder the reader is taken to have chosen when asked
-/// for a folder for their data, without asking (used by tests).
-pub const PICK_DATA_FOLDER_ENV: &str = "OPENDICT_PICK_DATA_FOLDER";
+/// for a folder, without asking (used by tests).
+pub const PICK_FOLDER_ENV: &str = "OPENDICT_PICK_FOLDER";
 
 /// Environment variable naming the port on which a test build's webviews accept the
 /// DevTools protocol, for the end-to-end tests. Ignored by release builds.
@@ -51,16 +52,41 @@ fn open_e2e_debug_port(context: &mut tauri::Context<tauri::Wry>) {
     }
 }
 
+/// Two copies of the app on the same data would each save what they hold over what the
+/// other saved. Starting it again therefore brings the running one forward instead. A copy
+/// with data of its own (`OPENDICT_DATA_DIR`) is an app of its own; so is a development
+/// build, which would otherwise only bring the installed OpenDict forward, and share its
+/// data.
+fn name_the_instance(context: &mut tauri::Context<tauri::Wry>) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let identifier = &mut context.config_mut().identifier;
+    if cfg!(debug_assertions) {
+        identifier.push_str(".dev");
+    }
+    if let Some(dir) = std::env::var_os(DATA_DIR_ENV) {
+        let mut hasher = DefaultHasher::new();
+        dir.hash(&mut hasher);
+        identifier.push_str(&format!(".data{:x}", hasher.finish()));
+    }
+}
+
 pub fn run() {
-    #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
+    name_the_instance(&mut context);
     #[cfg(all(windows, debug_assertions))]
     open_e2e_debug_port(&mut context);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // First of all plugins, so that a second copy ends before it has read or written anything.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        mini::show_main(app);
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(mini::shortcut_plugin())
+        .plugin(entry_protocol::frame_guard())
         .register_asynchronous_uri_scheme_protocol(
             entry_protocol::SCHEME,
             |context, request, responder| {
@@ -83,12 +109,15 @@ pub fn run() {
             };
             let state = AppState::load(&home, override_folder);
             let appearance = state.appearance();
-            let data_dir = state.data_directory().path;
-            commands::start_indexing(app.handle(), &state);
+            let data = state.data_directory();
+            let (handle, indexed) = (app.handle().clone(), state.clone());
+            // Waits for the Library to be opened, which the window does not.
+            std::thread::spawn(move || commands::start_indexing(&handle, &indexed));
             app.manage(state);
             let chrome = window::build_main(app)?;
             app.manage(chrome);
-            mini::set_up(app, &data_dir)?;
+            mini::set_up(app, &data)?;
+            mini::keep_main(app);
             // The reader's theme and zoom from the last session, as soon as the windows are
             // there (the Mini Window too): their frames and Mica follow the theme.
             commands::apply_theme(app.handle(), appearance.theme);
@@ -96,57 +125,118 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            window::window_chrome,
             commands::look_up,
             commands::suggest,
-            commands::headwords_after,
+            commands::suggest_after,
+            commands::elsewhere,
             commands::library,
+            commands::change_library,
+            commands::choose_folder,
             commands::add_library_folder,
             commands::remove_library_folder,
             commands::rescan_library,
-            commands::set_dictionary_enabled,
-            commands::move_dictionary,
             commands::register_dictionary,
             commands::index_library,
             commands::cancel_indexing,
-            commands::set_allow_network,
-            commands::appearance,
-            commands::set_theme,
-            commands::set_language,
-            commands::set_as_authored,
-            commands::set_all_as_authored,
-            commands::set_text_size,
-            commands::set_zoom,
-            commands::word_books,
-            commands::toggle_word,
-            commands::create_word_book,
-            commands::rename_word_book,
-            commands::delete_word_book,
-            commands::choose_word_book,
-            commands::remove_saved_word,
-            commands::set_word_note,
-            commands::export_word_book,
             commands::history,
-            commands::record_lookup,
-            commands::clear_history,
-            commands::create_group,
-            commands::rename_group,
-            commands::delete_group,
-            commands::set_in_group,
-            commands::move_in_group,
-            commands::set_current_group,
-            commands::elsewhere,
+            commands::change_history,
+            commands::word_books,
+            commands::change_word_books,
+            commands::export_word_book,
+            commands::appearance,
+            commands::change_appearance,
+            commands::set_allow_network,
+            commands::set_as_authored,
+            commands::set_aside,
             commands::data_directory,
-            commands::choose_data_folder,
             commands::move_data_directory,
             commands::use_data_directory,
-            window::window_chrome,
             commands::mini_summons,
             commands::close_mini,
             commands::open_in_main,
+            commands::quit,
             commands::mini_settings,
             commands::set_shortcut,
             commands::set_watch_clipboard,
         ])
-        .run(context)
-        .expect("OpenDict failed to start");
+        .build(context)
+        .expect("OpenDict failed to start")
+        .run(|_app, _event| {
+            // A click on the Dock icon while the main window is closed.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                mini::show_main(_app);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    /// A command that is not handled, or that no window may call, fails only when it is
+    /// called; a permission for one that is gone fails nothing at all.
+    #[test]
+    fn every_command_may_be_called_by_some_window_and_no_other_is_named() {
+        let sources = [include_str!("commands.rs"), include_str!("window.rs")];
+        let commands: BTreeSet<String> = sources
+            .iter()
+            .flat_map(|source| source.split("\n#[tauri::command").skip(1))
+            .map(|declared| {
+                let (_, name) = declared.split_once("fn ").unwrap();
+                format!(
+                    "allow-{}",
+                    name.split('(').next().unwrap().replace('_', "-")
+                )
+            })
+            .collect();
+        let (_, handled) = include_str!("lib.rs")
+            .split_once("tauri::generate_handler![")
+            .unwrap();
+        let handled: BTreeSet<String> = handled
+            .split_once(']')
+            .unwrap()
+            .0
+            .split(',')
+            .filter_map(|command| command.trim().rsplit_once("::"))
+            .map(|(_, name)| format!("allow-{}", name.replace('_', "-")))
+            .collect();
+        assert_eq!(handled, commands);
+        let capabilities = [
+            include_str!("../capabilities/default.json"),
+            include_str!("../capabilities/mini.json"),
+        ];
+        let allowed: BTreeSet<String> = capabilities
+            .iter()
+            .flat_map(|text| {
+                let capability: serde_json::Value = serde_json::from_str(text).unwrap();
+                capability["permissions"].as_array().unwrap().clone()
+            })
+            .map(|permission| permission.as_str().unwrap().to_owned())
+            .filter(|permission| permission.starts_with("allow-"))
+            .collect();
+        assert_eq!(allowed, commands);
+        // The build writes a permission file for every command, but leaves those of commands
+        // that are gone.
+        let generated = concat!(env!("CARGO_MANIFEST_DIR"), "/permissions/autogenerated");
+        let generated: BTreeSet<String> = std::fs::read_dir(generated)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .map(|path| {
+                format!(
+                    "allow-{}",
+                    path.file_stem()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .replace('_', "-")
+                )
+            })
+            .collect();
+        assert_eq!(
+            generated, commands,
+            "stale files in permissions/autogenerated"
+        );
+    }
 }

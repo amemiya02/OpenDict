@@ -1,58 +1,23 @@
+//! Every `#[tauri::command]` is declared to Tauri, so that each needs an explicit permission
+//! in `capabilities/` and nothing is callable by accident. The list is read from the source,
+//! so a new command cannot be forgotten here.
+
+const SOURCES: [&str; 2] = ["src/commands.rs", "src/window.rs"];
+
 fn main() {
-    // Declaring the app's commands makes each one need an explicit permission in
-    // capabilities/, so nothing is callable by accident.
-    let manifest = tauri_build::AppManifest::new().commands(&[
-        "look_up",
-        "suggest",
-        "headwords_after",
-        "set_allow_network",
-        "library",
-        "add_library_folder",
-        "remove_library_folder",
-        "rescan_library",
-        "set_dictionary_enabled",
-        "move_dictionary",
-        "history",
-        "record_lookup",
-        "clear_history",
-        "data_directory",
-        "choose_data_folder",
-        "move_data_directory",
-        "use_data_directory",
-        "register_dictionary",
-        "appearance",
-        "set_theme",
-        "set_language",
-        "set_as_authored",
-        "set_all_as_authored",
-        "set_text_size",
-        "set_zoom",
-        "word_books",
-        "toggle_word",
-        "create_word_book",
-        "rename_word_book",
-        "delete_word_book",
-        "choose_word_book",
-        "remove_saved_word",
-        "set_word_note",
-        "export_word_book",
-        "index_library",
-        "cancel_indexing",
-        "create_group",
-        "rename_group",
-        "delete_group",
-        "set_in_group",
-        "move_in_group",
-        "set_current_group",
-        "elsewhere",
-        "window_chrome",
-        "mini_summons",
-        "close_mini",
-        "open_in_main",
-        "mini_settings",
-        "set_shortcut",
-        "set_watch_clipboard",
-    ]);
+    let mut commands: Vec<&'static str> = Vec::new();
+    for source in SOURCES {
+        println!("cargo::rerun-if-changed={source}");
+        let text = std::fs::read_to_string(source).expect("the command sources are here");
+        // Tauri wants them for as long as the build runs.
+        let text: &'static str = text.leak();
+        for declared in text.split("\n#[tauri::command").skip(1) {
+            let (_, name) = declared.split_once("fn ").expect("a command is a function");
+            let end = name.find('(').expect("a command has parameters");
+            commands.push(&name[..end]);
+        }
+    }
+    let manifest = tauri_build::AppManifest::new().commands(commands.leak());
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to run tauri-build");
 }

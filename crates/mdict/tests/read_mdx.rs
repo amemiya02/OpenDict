@@ -48,7 +48,7 @@ fn lists_headwords_in_file_order_across_key_blocks() {
     let mdx = Mdx::open(&path).unwrap();
 
     assert_eq!(
-        mdx.headwords().collect::<Vec<_>>(),
+        mdx.headwords().unwrap().collect::<Vec<_>>(),
         ["apple", "banana", "cherry", "食べる", "serendipity"]
     );
 }
@@ -172,7 +172,10 @@ fn opens_a_file_whose_key_index_is_encrypted_without_any_credentials() {
     let mdx = Mdx::open(&path).unwrap();
 
     assert_eq!(mdx.header().encrypted(), 2);
-    assert_eq!(mdx.headwords().collect::<Vec<_>>(), ["apple", "banana"]);
+    assert_eq!(
+        mdx.headwords().unwrap().collect::<Vec<_>>(),
+        ["apple", "banana"]
+    );
     assert_eq!(
         mdx.lookup("banana").unwrap(),
         [Record::Text("<p>a long fruit</p>".into())]

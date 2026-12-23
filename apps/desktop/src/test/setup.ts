@@ -1,6 +1,7 @@
-import { afterEach } from "vitest";
+import { afterEach, expect } from "vitest";
 import { cleanup } from "@testing-library/react";
 import { clearMocks } from "@tauri-apps/api/mocks";
+import { forbidden } from "./shell";
 
 // jsdom has <dialog> but not its methods: enough of them for the command palette. Esc
 // cancels and closes a modal dialog in browsers; here a keydown on it does.
@@ -29,9 +30,15 @@ if (typeof HTMLDialogElement !== "undefined" && !HTMLDialogElement.prototype.sho
   };
 }
 
+// jsdom has no media queries: none holds, until a test says otherwise.
+window.matchMedia ??= (query: string) =>
+  ({ media: query, matches: false, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList;
+
 afterEach(async () => {
   cleanup();
   // Let listeners removed on unmount finish unregistering before the mocks go away.
   await new Promise((resolve) => setTimeout(resolve, 0));
   clearMocks();
+  // The real shell would have refused these, whatever the test itself looked at.
+  expect(forbidden.splice(0)).toEqual([]);
 });

@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 import { useI18n } from "../i18n";
+import { quietly } from "../lib/quietly";
 
 type UpdateState =
   | { kind: "none" }
@@ -19,12 +20,9 @@ export function UpdateNotice() {
 
   useEffect(() => {
     let current = true;
-    check().then(
-      (update) => {
-        if (update && current) setState({ kind: "available", update });
-      },
-      () => {},
-    );
+    void quietly(check(), "OpenDict works without a network").then((update) => {
+      if (update && current) setState({ kind: "available", update });
+    });
     return () => {
       current = false;
     };
@@ -46,7 +44,7 @@ export function UpdateNotice() {
       setState({ kind: "available", update, failure: String(error) });
       return;
     }
-    await relaunch();
+    await quietly(relaunch(), "the new version is there at the next start");
   }
 
   switch (state.kind) {
@@ -61,7 +59,7 @@ export function UpdateNotice() {
           <button
             type="button"
             onClick={() => void install(state.update)}
-            className="h-5 rounded-sharp border border-rule px-1.5 text-text hover:bg-shade active:translate-y-px"
+            className="h-5 flex-none rounded-sharp border border-rule px-1.5 text-text hover:bg-shade active:translate-y-px"
           >
             {t.updateInstall}
           </button>
@@ -85,5 +83,5 @@ export function UpdateNotice() {
 }
 
 function Notice({ children }: { children: ReactNode }) {
-  return <span className="ml-auto flex items-center gap-sm">{children}</span>;
+  return <span className="ml-auto flex min-w-0 items-center gap-sm">{children}</span>;
 }

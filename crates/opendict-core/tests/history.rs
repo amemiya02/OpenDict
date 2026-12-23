@@ -82,10 +82,21 @@ fn clearing_history_forgets_every_lookup_for_good() {
 }
 
 #[test]
-fn a_damaged_history_file_is_an_error() {
+fn one_lookup_can_be_forgotten_and_clearing_can_be_undone() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("history.json");
-    std::fs::write(&file, "[ not json").unwrap();
+    let mut history = History::load(&file).unwrap();
+    for headword in ["apple", "banana", "cherry"] {
+        history.record(headword).unwrap();
+    }
 
-    assert!(History::load(&file).is_err());
+    history.forget("banana").unwrap();
+    assert_eq!(history.headwords(), ["cherry", "apple"]);
+    history.clear().unwrap();
+    history.undo().unwrap();
+
+    assert_eq!(
+        History::load(&file).unwrap().headwords(),
+        ["cherry", "apple"]
+    );
 }

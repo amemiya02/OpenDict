@@ -3,22 +3,25 @@
 //!
 //! The app's home folder (the platform's folder for the app's data) is where the data
 //! directory starts. Once it has been moved, a small file in the home folder says where
-//! it went; that file is the only thing the app keeps outside the data directory.
+//! it went; that file and the [mark](own_mark) by which the app knows its own moves are the
+//! only things it keeps outside the data directory.
 //!
 //! A move copies everything first and switches over only once the copy is complete and
 //! on disk; the old copy is removed last. A move that fails, is cancelled or is cut short
 //! leaves the reader's data where it was.
 
-use std::io::Write;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::json_file::{name_before_damage, patiently, write_whole};
 
-/// The names, inside the data directory, that the reader's data is kept under. Anything
-/// else in the folder is not OpenDict's and is never moved or removed.
+/// The names, inside the data directory, that the reader's data is kept under. Together
+/// with the damaged files [set aside](crate::JsonFile::load) beside them, that is what
+/// moves: anything else in the folder is not OpenDict's and is never touched.
 const DATA: [&str; 7] = [
     "library.json",
     "registrations.json",
@@ -34,8 +37,12 @@ const DATA: [&str; 7] = [
 const POINTER: &str = "data-directory.json";
 
 /// The file that says the OpenDict data beside it is not anyone's data: a move into the
-/// folder has not finished, or a move out of it has and left something behind.
+/// folder has not finished, or a move out of it has and left something behind. It holds the
+/// [mark](own_mark) of the computer whose move it is.
 const MOVING: &str = ".opendict-moving";
+
+/// The file in the home folder that this computer's [mark](own_mark) is kept in.
+const MARK: &str = "data-directory-mark";
 
 /// The folder the reader's Library record, registrations, indexes, preferences, History
 /// and Word Books are kept in.
@@ -86,7 +93,7 @@ impl DataDirectory {
             return Err(Error::DataDirectoryMissing(path));
         }
         // A move into this folder finished, but stopped before it could say so.
-        let _ = std::fs::remove_file(path.join(MOVING));
+        let _ = unmark(&path);
         Ok(DataDirectory {
             home: home.to_owned(),
             path,
@@ -147,24 +154,23 @@ impl DataDirectory {
         if there.starts_with(&here) {
             return Err(failed(to, "it is inside the data directory"));
         }
-        let marker = to.join(MOVING);
-        if marker.exists() {
-            // An earlier move into this folder was cut short; what it copied is not
-            // anyone's data yet.
+        let mark = own_mark(&self.home).map_err(|error| failed(&self.home, error))?;
+        let marked = std::fs::read_to_string(to.join(MOVING));
+        if marked.is_ok_and(|marked| marked == mark || there == resolve(&self.home)) {
+            // An earlier move of ours into this folder was cut short, or left this behind;
+            // it is not anyone's data. Beside another computer's mark it may well be: a
+            // synced folder can hold on to the mark of a move that has long finished.
             clear_unfinished(to).map_err(|error| failed(to, error))?;
         }
-        if holds_data(to) {
+        if !data_in(to).map_err(|error| failed(to, error))?.is_empty() {
             return Err(Error::DataDirectoryHoldsData(to.to_owned()));
         }
-        let present: Vec<&str> = DATA
-            .into_iter()
-            .filter(|name| self.path.join(name).exists())
-            .collect();
+        let present = data_in(&self.path).map_err(|error| failed(&self.path, error))?;
         let made = !to.exists();
         std::fs::create_dir_all(to).map_err(|error| failed(to, error))?;
         // Marks everything copied as unfinished until the move is done, so a move cut
         // short is recognised (and cleared) when the folder is chosen again.
-        if let Err(error) = write_durably(&marker, b"") {
+        if let Err(error) = write_whole(&to.join(MOVING), mark.as_bytes()) {
             undo(to, made);
             return Err(failed(to, error));
         }
@@ -194,19 +200,19 @@ impl DataDirectory {
             return Err(error);
         }
         // The data is in its new place from here on; the marker only says so twice.
-        let _ = std::fs::remove_file(&marker);
+        let _ = unmark(to);
 
         // The old copy goes last. It is marked first, so whatever of it cannot be removed
         // now is known for a leftover and never stops the data moving back.
         let old = std::mem::replace(&mut self.path, to.to_owned());
-        let _ = write_durably(&old.join(MOVING), b"");
+        let _ = write_whole(&old.join(MOVING), mark.as_bytes());
         let left_behind: Vec<PathBuf> = present
             .iter()
             .map(|name| old.join(name))
             .filter(|path| remove(path).is_err())
             .collect();
         if left_behind.is_empty() {
-            let _ = std::fs::remove_file(old.join(MOVING));
+            let _ = unmark(&old);
         }
         Ok(Some(Relocation { left_behind }))
     }
@@ -225,6 +231,30 @@ impl DataDirectory {
     }
 }
 
+/// The mark of the app in `home`, by which it tells a move of its own from another
+/// computer's: a random name, made up the first time it is needed.
+fn own_mark(home: &Path) -> std::io::Result<String> {
+    let file = home.join(MARK);
+    match std::fs::read_to_string(&file) {
+        Ok(mark) if !mark.is_empty() => return Ok(mark),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    // The standard library's hash keys are the randomness it has.
+    let random = || RandomState::new().build_hasher().finish();
+    let mark = format!("{:016x}{:016x}", random(), random());
+    write_whole(&file, mark.as_bytes())?;
+    Ok(mark)
+}
+
+/// Takes the marker out of `folder`, if there is one.
+fn unmark(folder: &Path) -> std::io::Result<()> {
+    patiently(|| match std::fs::remove_file(folder.join(MOVING)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    })
+}
+
 /// Records in the app's `home` that the data directory is `to`, in one step.
 fn point(home: &Path, to: &Path) -> Result<()> {
     let pointer = home.join(POINTER);
@@ -239,9 +269,7 @@ fn point(home: &Path, to: &Path) -> Result<()> {
         path: to.to_owned(),
     })
     .expect("the pointer serialises");
-    let partial = pointer.with_extension("json.partial");
-    write_durably(&partial, text.as_bytes()).map_err(|error| failed(&pointer, error))?;
-    std::fs::rename(&partial, &pointer).map_err(|error| failed(&pointer, error))
+    write_whole(&pointer, text.as_bytes()).map_err(|error| failed(&pointer, error))
 }
 
 /// A copy in progress, reporting as it goes.
@@ -285,9 +313,27 @@ impl Copy<'_> {
     }
 }
 
-/// Whether `folder` holds any of a reader's data.
-fn holds_data(folder: &Path) -> bool {
-    DATA.iter().any(|name| folder.join(name).exists())
+/// The names in `folder` that are the reader's data, damaged files set aside included.
+fn data_in(folder: &Path) -> std::io::Result<Vec<String>> {
+    let is_data = |name: &str| {
+        DATA.contains(&name) || name_before_damage(name).is_some_and(|name| DATA.contains(&&*name))
+    };
+    let children = match std::fs::read_dir(folder) {
+        // The home folder is made when something is first saved.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        children => children?,
+    };
+    let mut names = Vec::new();
+    for child in children {
+        // A name that is not Unicode is none of ours.
+        if let Ok(name) = child?.file_name().into_string()
+            && is_data(&name)
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// `path` with links and `..` resolved, as far as it exists, so two spellings of one
@@ -338,13 +384,10 @@ fn remove(path: &Path) -> std::io::Result<()> {
 
 /// Removes what an unfinished move copied into `folder`, and the marker last.
 fn clear_unfinished(folder: &Path) -> std::io::Result<()> {
-    for name in DATA {
-        let path = folder.join(name);
-        if path.exists() {
-            remove(&path)?;
-        }
+    for name in data_in(folder)? {
+        remove(&folder.join(name))?;
     }
-    std::fs::remove_file(folder.join(MOVING))
+    unmark(folder)
 }
 
 /// Takes back a move into `folder` that did not finish, as far as it can: what was
@@ -353,12 +396,6 @@ fn undo(folder: &Path, made: bool) {
     if clear_unfinished(folder).is_ok() && made {
         let _ = std::fs::remove_dir(folder);
     }
-}
-
-fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 fn failed(path: &Path, error: impl std::fmt::Display) -> Error {

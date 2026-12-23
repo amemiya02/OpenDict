@@ -1,345 +1,423 @@
-import { describe, expect, it } from "vitest";
-import { render, screen, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { emit } from "@tauri-apps/api/event";
-import { mockIPC } from "@tauri-apps/api/mocks";
-import { act } from "react";
-import { App } from "./App";
-import { I18nProvider, type Locale } from "./i18n";
-import type { Dictionary, Library } from "./lib/ipc";
+import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { openApp, pageOf, said, searchField } from "./test/interface";
+import { CIDIAN, KOKUGO, LEARNER, type FakeDictionary, type FakeShellOptions } from "./test/shell";
+import type { Dictionary, Group, Library, OpenFailure } from "./lib/ipc";
 
-const english: Dictionary = {
-  id: "en01",
-  title: "Sample English Dictionary",
-  path: "D:\\Dictionaries\\english.mdx",
-  entryCount: 4120,
-  size: 38 * 1024 * 1024,
-  enabled: true,
-  index: { state: "ready" },
-};
-const japanese: Dictionary = {
-  id: "ja02",
-  title: "サンプル国語辞典",
-  path: "D:\\Dictionaries\\日本語\\japanese.mdx",
-  entryCount: 2740,
-  size: 54 * 1024 * 1024,
-  enabled: true,
-  index: { state: "ready" },
-};
+const EXAM: Group = { id: "exam", name: "Exam", dictionaries: ["cidian", "learner"] };
 
-const bought: Dictionary = {
-  id: "bo03",
-  title: "Bought Dictionary",
-  path: "D:\\Dictionaries\\bought.mdx",
-  entryCount: 900,
-  size: 2 * 1024 * 1024,
-  enabled: true,
-  index: { state: "ready" },
-};
-const EMAIL = "reader@example.com";
-const CODE = "0123 4567 89AB CDEF 0123 4567 89AB CDEF";
-
-const empty: Library = { folders: [], dictionaries: [], failures: [], indexing: null, problem: null, groups: [], currentGroup: null };
-const stocked: Library = {
-  folders: [{ path: "D:\\Dictionaries", dictionaryCount: 3, problem: null }],
-  dictionaries: [english, japanese],
-  failures: [{ path: "D:\\Dictionaries\\notes.mdx", reason: { kind: "notADictionary" } }],
-  indexing: null,
-  problem: null,
-  groups: [],
-  currentGroup: null,
-};
-
-const locked: Library = {
-  ...stocked,
-  failures: [...stocked.failures, { path: bought.path, reason: { kind: "needsRegistrationCode" } }],
-};
-
-/** A fake shell: keeps a Library, records every command, and answers like the real one. */
-function fakeShell(initial: Library, { picked = stocked }: { picked?: Library | null } = {}) {
-  let library = initial;
-  const calls: { command: string; args: Record<string, unknown> }[] = [];
-  mockIPC((command, payload) => {
-    const args = (payload ?? {}) as Record<string, unknown>;
-    // The headword column's reads are not Library commands; they are answered, not recorded.
-    if (command === "suggest") return { items: [], lemma: null, near: false, miss: false, browse: true };
-    if (command === "headwords_after") return [];
-    calls.push({ command, args });
-    switch (command) {
-      case "library":
-        return library;
-      case "look_up":
-        return [];
-      case "add_library_folder":
-        if (picked) library = picked;
-        return picked;
-      case "rescan_library":
-        return library;
-      case "index_library":
-        return library;
-      case "cancel_indexing":
-        return null;
-      case "remove_library_folder":
-        library = empty;
-        return library;
-      case "set_dictionary_enabled":
-        library = {
-          ...library,
-          dictionaries: library.dictionaries.map((d) => (d.id === args.id ? { ...d, enabled: args.enabled as boolean } : d)),
-        };
-        return library;
-      case "move_dictionary": {
-        const list = [...library.dictionaries];
-        const from = list.findIndex((d) => d.id === args.id);
-        const to = from + (args.direction === "up" ? -1 : 1);
-        [list[from], list[to]] = [list[to]!, list[from]!];
-        library = { ...library, dictionaries: list };
-        return library;
-      }
-      case "register_dictionary": {
-        // Like the shell: the right e-mail and code unlock it; a typed error otherwise.
-        if (args.code === "") throw { kind: "codeNeeded" };
-        if (args.path !== bought.path || args.email !== EMAIL || args.code !== CODE) throw { kind: "wrongCode" };
-        library = {
-          ...library,
-          dictionaries: [...library.dictionaries, bought],
-          failures: library.failures.filter((f) => f.path !== bought.path),
-        };
-        return library;
-      }
-    }
-    throw new Error(`unexpected command ${command}`);
-  }, { shouldMockEvents: true });
-  return calls;
+async function openLibrary(options: FakeShellOptions = {}) {
+  const opened = await openApp(options);
+  await opened.user.click(screen.getByRole("button", { name: "Library" }));
+  await pageOf("Library");
+  return opened;
 }
 
-function renderApp(locale: Locale = "en") {
-  render(
-    <I18nProvider locale={locale}>
-      <App />
-    </I18nProvider>,
-  );
-}
+/** The titles in a list of Dictionaries, in order. */
+const titles = (list = "Dictionaries") => within(screen.getByRole("list", { name: list })).getAllByRole("listitem").map((row) => row.querySelector("b:not([aria-hidden])")!.textContent);
+const box = (name: string) => screen.getByRole<HTMLInputElement>("checkbox", { name });
+const order = (library: Library) => library.dictionaries.map((dictionary) => dictionary.id);
 
-async function openLibrary() {
-  await userEvent.click(await screen.findByRole("button", { name: "Manage" }));
-  return screen.findByRole("heading", { level: 1, name: "【Library】" });
-}
-
-describe("Library view", () => {
-  it("tells the reader of an empty Library how to add a Library Folder", async () => {
-    const calls = fakeShell(empty);
-    renderApp();
-
-    expect(await screen.findByText(/No dictionaries yet/)).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "Add folder…" }));
-
-    expect(calls.map((c) => c.command)).toContain("add_library_folder");
-    expect(await screen.findByRole("heading", { level: 1, name: "【Library】" })).toBeTruthy();
-    expect(screen.getByRole("rowheader", { name: /Sample English Dictionary/ })).toBeTruthy();
-  });
-
+describe("the Library", () => {
   it("lists each Dictionary with its name, Entry count and size, in Library order", async () => {
-    fakeShell(stocked);
-    renderApp();
     await openLibrary();
-
-    const rows = within(screen.getByRole("table")).getAllByRole("row").slice(1);
-    expect(rows.map((row) => within(row).getByRole("rowheader").textContent)).toEqual([
-      "SSample English Dictionary",
-      "ササンプル国語辞典",
-    ]);
-    expect(rows[0]!.textContent).toContain("4,120");
-    expect(rows[0]!.textContent).toContain("38 MB");
-    expect(screen.getByText("D:\\Dictionaries")).toBeTruthy();
-    expect(screen.getByText("3 dictionaries found")).toBeTruthy();
+    expect(titles()).toEqual([LEARNER.title, KOKUGO.title, CIDIAN.title]);
+    const [first] = within(screen.getByRole("list", { name: "Dictionaries" })).getAllByRole("listitem");
+    expect(first!.textContent).toBe("LLearner's Dictionary538 MB");
+    screen.getByText("3 dictionaries", { selector: "header *" });
   });
 
-  it("enables and disables a Dictionary with its switch", async () => {
-    const calls = fakeShell(stocked);
-    renderApp();
-    await openLibrary();
-
-    const toggle = screen.getByRole("switch", { name: "Enable Sample English Dictionary" });
-    expect(toggle).toHaveProperty("checked", true);
-    await userEvent.click(toggle);
-
-    expect(calls.at(-1)).toEqual({ command: "set_dictionary_enabled", args: { id: "en01", enabled: false } });
-    expect(await screen.findByRole("switch", { name: "Enable Sample English Dictionary", checked: false })).toBeTruthy();
-    expect(screen.getByText("1 dictionary")).toBeTruthy();
+  it("takes the focus when it opens, and Esc goes back to the page and the search field", async () => {
+    const { user } = await openLibrary();
+    expect(document.activeElement).toBe(await pageOf("Library"));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("heading", { name: "【Library】" })).toBeNull();
+    expect(document.activeElement).toBe(searchField());
   });
 
-  it("moves a Dictionary up and down; the ends cannot move further", async () => {
-    const calls = fakeShell(stocked);
-    renderApp();
-    await openLibrary();
-
-    expect(screen.getByRole("button", { name: "Move up: Sample English Dictionary" })).toHaveProperty("disabled", true);
-    expect(screen.getByRole("button", { name: "Move down: サンプル国語辞典" })).toHaveProperty("disabled", true);
-    await userEvent.click(screen.getByRole("button", { name: "Move up: サンプル国語辞典" }));
-
-    expect(calls.at(-1)).toEqual({ command: "move_dictionary", args: { id: "ja02", direction: "up" } });
-    const rows = within(screen.getByRole("table")).getAllByRole("row").slice(1);
-    expect(within(rows[0]!).getByRole("rowheader").textContent).toContain("サンプル国語辞典");
+  it("without Dictionaries says how to add a Library Folder, and shows the ones found", async () => {
+    let chosen: string | null = null;
+    const { user, shell } = await openApp({ dictionaries: [], library: { folders: [] }, commands: { choose_folder: () => chosen } });
+    screen.getByText("No dictionaries yet.");
+    await user.click(screen.getByRole("button", { name: "Add folder…" }));
+    screen.getByText("No dictionaries yet."); // the reader closed the dialog
+    expect(shell.sent("add_library_folder")).toEqual([]);
+    chosen = "/books";
+    await user.click(screen.getByRole("button", { name: "Add folder…" }));
+    await pageOf("Library");
+    screen.getByText("/books");
   });
 
-  it("rescans and removes Library Folders", async () => {
-    const calls = fakeShell(stocked);
-    renderApp();
-    await openLibrary();
-
-    await userEvent.click(screen.getByRole("button", { name: "Rescan" }));
-    expect(calls.at(-1)?.command).toBe("rescan_library");
-
-    await userEvent.click(screen.getByRole("button", { name: "Remove D:\\Dictionaries" }));
-    expect(calls.at(-1)).toEqual({ command: "remove_library_folder", args: { path: "D:\\Dictionaries" } });
-    expect(await screen.findByText(/No dictionaries yet/)).toBeTruthy();
+  it("says that it scans while it does, not while the reader is choosing a folder, and takes changes meanwhile", async () => {
+    let choose = (path: string): void => void path;
+    const { user, shell } = await openLibrary({ commands: { choose_folder: () => new Promise((resolve) => (choose = resolve)) } });
+    await user.click(screen.getByRole("checkbox", { name: `Enable ${LEARNER.title}` }));
+    await waitFor(() => expect(said()).toBe(`${LEARNER.title} disabled.`));
+    const release = shell.hold("add_library_folder");
+    await user.click(screen.getByRole("button", { name: "Add folder…" }));
+    expect(screen.queryByText("Scanning…")).toBeNull();
+    await act(async () => choose("/more"));
+    expect(screen.getAllByText("Scanning…").length).toBeGreaterThan(0);
+    expect(said()).toBe(`${LEARNER.title} disabled.`); // a scan is not undone, so the offer stands
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(shell.kept.library.dictionaries[0]!.enabled).toBe(true));
+    await release();
+    expect(screen.queryByText("Scanning…")).toBeNull();
+    screen.getByText("/more");
   });
 
-  it("lists Dictionaries that failed to open with a plain reason", async () => {
-    fakeShell(stocked);
-    renderApp("ja");
-    await userEvent.click(await screen.findByRole("button", { name: "辞書と設定" }));
-
-    const failure = await screen.findByText("D:\\Dictionaries\\notes.mdx");
-    expect(failure.closest("li")?.textContent).toContain("辞書ファイルではありません");
+  it("opens as soon as a folder is chosen, and leaves the reader alone when it has been scanned", async () => {
+    const { user, shell } = await openApp({ dictionaries: [], commands: { choose_folder: () => "/books" } });
+    const release = shell.hold("add_library_folder");
+    await user.click(screen.getByRole("button", { name: "Add folder…" }));
+    await pageOf("Library");
+    await user.type(searchField(), "serv");
+    await release();
+    await user.keyboard("er");
+    expect(searchField().value).toBe("server");
+    expect(screen.queryByRole("heading", { name: "【Library】" })).toBeNull();
   });
 
-  it("opens a Dictionary that needs a registration code once the reader enters it", async () => {
-    const calls = fakeShell(locked);
-    renderApp();
-    await openLibrary();
+  it("says that it is still being opened, not that there is nothing in it", async () => {
+    let open: () => void = () => {};
+    const { user, shell } = await openApp({ history: ["serve"], commands: { library: () => new Promise((resolve) => (open = () => resolve(shell.kept.library))) } });
+    screen.getByText("Opening the Library…");
+    screen.getByRole("button", { name: "serve" }); // what is there already
+    expect(screen.queryByText("No dictionaries yet.")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Library" }));
+    screen.getByText("Opening the Library…");
+    open();
+    await pageOf("Library");
+  });
 
-    const failure = screen.getByText(bought.path).closest("li")!;
-    expect(failure.textContent).toContain("needs its registration code");
-    await userEvent.click(within(failure).getByRole("button", { name: `Enter the registration code for ${bought.path}` }));
-    await userEvent.type(screen.getByLabelText("E-mail"), EMAIL);
-    await userEvent.type(screen.getByLabelText("Registration code"), CODE);
-    await userEvent.click(screen.getByRole("button", { name: "Unlock" }));
+  it("says why nothing answers, instead of blaming the word", async () => {
+    const { user, shell } = await openApp({ dictionaries: [] });
+    await user.type(searchField(), "serve");
+    screen.getByText("No dictionaries yet.");
+    screen.getByRole("button", { name: "Add folder…" });
+    expect(screen.queryByText(/Nothing found/)).toBeNull();
 
-    expect(calls.at(-1)).toEqual({
-      command: "register_dictionary",
-      args: { path: bought.path, email: EMAIL, code: CODE },
+    const notYet: Dictionary = { id: "learner", title: LEARNER.title!, path: "/library/learner.mdx", entryCount: 5, size: 1, enabled: true, index: { state: "pending" } };
+    const indexing = { dictionaryId: "learner", title: LEARNER.title!, done: 1, total: 5, waiting: 0 };
+    await shell.emit("library", { ...shell.kept.library, dictionaries: [notYet], indexing });
+    await screen.findByText(/being indexed, once/);
+    await shell.emit("library", { ...shell.kept.library, dictionaries: [notYet], indexing: null });
+    await screen.findByText("1 dictionary is not indexed yet.");
+    await shell.emit("library", { ...shell.kept.library, dictionaries: [{ ...notYet, enabled: false, index: { state: "ready" } }] });
+    await screen.findByText(/No dictionary answers here/);
+    await user.click(within(screen.getByRole("main")).getByRole("button", { name: "Library" }));
+    await pageOf("Library");
+  });
+
+  it("enables and disables a Dictionary, and takes that back", async () => {
+    const { user, shell } = await openLibrary();
+    await user.click(box(`Enable ${KOKUGO.title}`));
+    await waitFor(() => expect(box(`Enable ${KOKUGO.title}`).checked).toBe(false));
+    expect(said()).toBe(`${KOKUGO.title} disabled.`);
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(box(`Enable ${KOKUGO.title}`).checked).toBe(true));
+    expect(shell.changes("library")).toEqual([{ kind: "enable", ids: ["kokugo"], enabled: false }, { kind: "undo" }]);
+  });
+
+  it("ticks a run with Shift and all with the box in the head", async () => {
+    const { user, shell } = await openLibrary();
+    await user.click(box(`Enable ${LEARNER.title}`));
+    await waitFor(() => expect(box("Enable all dictionaries shown").indeterminate).toBe(true));
+    await user.keyboard("{Shift>}");
+    await user.click(box(`Enable ${CIDIAN.title}`));
+    await user.keyboard("{/Shift}");
+    await waitFor(() => expect(shell.kept.library.dictionaries.map((d) => d.enabled)).toEqual([false, false, false]));
+    expect(shell.changes("library").at(-1)).toEqual({ kind: "enable", ids: ["kokugo", "cidian"], enabled: false }); // only the ones it changes
+    await user.click(box("Enable all dictionaries shown"));
+    await waitFor(() => expect(shell.kept.library.dictionaries.every((d) => d.enabled)).toBe(true));
+  });
+
+  it("filters a long list, ticking only what it shows, and Esc clears the filter first", async () => {
+    const many = Array.from({ length: 14 }, (_, i): FakeDictionary => ({ id: `d${i}`, title: i % 2 ? `Odd ${i}` : `Even ${i}`, words: ["a"] }));
+    const { user, shell } = await openLibrary({ dictionaries: many });
+    await user.type(screen.getByRole("searchbox", { name: "Filter dictionaries" }), "odd");
+    expect(titles()).toHaveLength(7);
+    await user.click(box("Enable all dictionaries shown"));
+    await waitFor(() => expect(shell.kept.library.dictionaries.filter((d) => d.enabled)).toHaveLength(7));
+    expect(shell.kept.library.dictionaries.filter((d) => d.enabled).every((d) => d.title.startsWith("Even"))).toBe(true);
+    await user.type(screen.getByRole("searchbox", { name: "Filter dictionaries" }), "{Escape}");
+    expect(titles()).toHaveLength(14);
+    await pageOf("Library"); // still here
+  });
+
+  it("removes a Library Folder and says its Dictionaries' places are kept", async () => {
+    const { user } = await openLibrary();
+    await user.click(screen.getByRole("button", { name: "Remove /library" }));
+    await waitFor(() => expect(said()).toMatch(/^Removed \/library from the Library\./));
+    expect(screen.queryByText("/library")).toBeNull();
+  });
+
+  it("says what in the Library Folders could not be read", async () => {
+    await openLibrary({
+      library: {
+        folders: [
+          { path: "/library", dictionaryCount: 3, unreadable: ["/library/locked"], problem: null },
+          { path: "/gone", dictionaryCount: 0, unreadable: [], problem: "not found" },
+        ],
+      },
     });
-    expect(await screen.findByRole("rowheader", { name: /Bought Dictionary/ })).toBeTruthy();
-    expect(screen.queryByText(bought.path)).toBeNull();
-    expect(screen.getByRole("status").textContent).toContain("Bought Dictionary is unlocked");
+    screen.getByText("This subfolder cannot be read: /library/locked");
+    screen.getByText("Cannot be read: not found");
   });
 
-  it("says plainly when the code or e-mail is wrong, and keeps the form open", async () => {
-    fakeShell(locked);
-    renderApp();
-    await openLibrary();
-
-    await userEvent.click(screen.getByRole("button", { name: `Enter the registration code for ${bought.path}` }));
-    await userEvent.type(screen.getByLabelText("E-mail"), "someone@example.com");
-    await userEvent.type(screen.getByLabelText("Registration code"), CODE);
-    await userEvent.click(screen.getByRole("button", { name: "Unlock" }));
-
-    expect((await screen.findByRole("alert")).textContent).toBe(
-      "This registration code and e-mail do not unlock the dictionary. Check both and try again.",
-    );
-    expect(screen.getByLabelText("E-mail")).toHaveProperty("value", "someone@example.com");
-    expect(screen.queryByRole("rowheader", { name: /Bought Dictionary/ })).toBeNull();
+  it("shows how far indexing is, stops it, and starts it again", async () => {
+    const { user, shell } = await openLibrary();
+    await shell.emit("library", { ...shell.kept.library, indexing: { dictionaryId: "learner", title: LEARNER.title, done: 30, total: 120, waiting: 1 } });
+    const [bar] = screen.getAllByRole<HTMLProgressElement>("progressbar", { name: `Indexing ${LEARNER.title}` });
+    expect([bar!.value, bar!.max]).toEqual([30, 120]);
+    await user.click(screen.getByRole("button", { name: "Stop indexing" }));
+    expect(shell.sent("cancel_indexing")).toHaveLength(1);
+    const pending = structuredClone(shell.kept.library);
+    pending.dictionaries[0]!.index = { state: "pending" };
+    pending.dictionaries[1]!.index = { state: "failed", detail: "the disk is full" };
+    await shell.emit("library", pending);
+    screen.getByText("1 dictionary is not indexed yet.");
+    screen.getByText("Not indexed yet");
+    screen.getByText("Could not be indexed: the disk is full");
+    await user.click(screen.getByRole("button", { name: "Index now" }));
+    expect(shell.sent("index_library")).toHaveLength(1);
   });
 
-  it("checks the shape of a code before sending it", async () => {
-    const calls = fakeShell(locked);
-    renderApp();
-    await openLibrary();
-
-    await userEvent.click(screen.getByRole("button", { name: `Enter the registration code for ${bought.path}` }));
-    await userEvent.type(screen.getByLabelText("E-mail"), EMAIL);
-    await userEvent.type(screen.getByLabelText("Registration code"), "12345");
-    await userEvent.click(screen.getByRole("button", { name: "Unlock" }));
-
-    expect((await screen.findByRole("alert")).textContent).toBe(
-      "A registration code is 32 characters, each 0–9 or A–F.",
-    );
-    expect(calls.map((c) => c.command)).not.toContain("register_dictionary");
+  it("answers to quick changes land in the order they were made", async () => {
+    const { user, shell } = await openLibrary();
+    const release = shell.hold("change_library", ({ change }) => (change as { ids: string[] }).ids?.[0] === "learner");
+    await user.click(box(`Enable ${LEARNER.title}`));
+    await user.click(box(`Enable ${CIDIAN.title}`));
+    expect(shell.changes("library")).toHaveLength(1); // the second waits for the first
+    await release();
+    await waitFor(() => expect(shell.changes("library")).toHaveLength(2));
+    await waitFor(() => expect([box(`Enable ${LEARNER.title}`).checked, box(`Enable ${CIDIAN.title}`).checked]).toEqual([false, false]));
   });
 
-  it("asks for the code when the e-mail alone is not enough", async () => {
-    fakeShell(locked);
-    renderApp();
-    await openLibrary();
+  it("a first Library that arrives late does not replace a newer one", async () => {
+    let answer: (library: Library) => void = () => {};
+    const { shell } = await openApp({ commands: { library: () => new Promise((resolve) => (answer = resolve)) } });
+    const old = structuredClone(shell.kept.library);
+    await shell.emit("library", { ...old, dictionaries: old.dictionaries.slice(0, 1) });
+    await screen.findByRole("button", { name: "1 dictionary" });
+    answer(old);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    screen.getByRole("button", { name: "1 dictionary" });
+  });
+});
 
-    await userEvent.click(screen.getByRole("button", { name: `Enter the registration code for ${bought.path}` }));
-    await userEvent.type(screen.getByLabelText("E-mail"), EMAIL);
-    await userEvent.click(screen.getByRole("button", { name: "Unlock" }));
+describe("putting Dictionaries in order", () => {
+  const grip = (title: string) => screen.getByRole("button", { name: `Move ${title}` });
 
-    expect((await screen.findByRole("alert")).textContent).toBe(
-      "This dictionary does not carry its code. Enter the registration code as well.",
-    );
+  it("moves one with ↑, ↓, Home and End on its grip, keeping the focus there", async () => {
+    const { user, shell } = await openLibrary();
+    grip(LEARNER.title!).focus();
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(order(shell.kept.library)).toEqual(["kokugo", "learner", "cidian"]));
+    expect(document.activeElement).toBe(grip(LEARNER.title!));
+    await user.keyboard("{End}");
+    await waitFor(() => expect(order(shell.kept.library)).toEqual(["kokugo", "cidian", "learner"]));
+    await user.keyboard("{ArrowDown}"); // already last
+    await user.keyboard("{Home}");
+    await waitFor(() => expect(order(shell.kept.library)).toEqual(["learner", "kokugo", "cidian"]));
+    expect(shell.changes("library")).toHaveLength(3);
+    expect(said()).toBe(`${LEARNER.title} moved.`);
   });
 
-  it("cancelling the form sends nothing", async () => {
-    const calls = fakeShell(locked);
-    renderApp();
-    await openLibrary();
-
-    await userEvent.click(screen.getByRole("button", { name: `Enter the registration code for ${bought.path}` }));
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-
-    expect(screen.queryByLabelText("E-mail")).toBeNull();
-    expect(calls.map((c) => c.command)).not.toContain("register_dictionary");
-  });
-
-  it("says when a kept code no longer unlocks a Dictionary, and offers to enter it again", async () => {
-    fakeShell({ ...locked, failures: [{ path: bought.path, reason: { kind: "wrongRegistrationCode" } }] });
-    renderApp();
-    await openLibrary();
-
-    const failure = screen.getByText(bought.path).closest("li")!;
-    expect(failure.textContent).toContain("The registration code kept for it no longer unlocks it.");
-    expect(within(failure).getByRole("button", { name: `Enter the registration code for ${bought.path}` })).toBeTruthy();
-  });
-
-  it("shows indexing progress as the shell reports it, and cancels it", async () => {
-    const calls = fakeShell(stocked);
-    renderApp();
-    await openLibrary();
-
-    const indexing: Library = {
-      ...stocked,
-      dictionaries: [english, { ...japanese, index: { state: "pending" } }],
-      indexing: { dictionaryId: "ja02", title: "サンプル国語辞典", done: 685, total: 2740, waiting: 0 },
-    };
-    await act(() => emit("library", indexing));
-
-    const progress = await screen.findByRole("progressbar", { name: "Indexing サンプル国語辞典" });
-    expect(progress.getAttribute("value")).toBe("685");
-    expect(progress.getAttribute("max")).toBe("2740");
-    expect(screen.getByText(/25%/)).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "Stop indexing" }));
-    expect(calls.at(-1)?.command).toBe("cancel_indexing");
-  });
-
-  it("says which Dictionaries are not indexed and offers to index them", async () => {
-    const calls = fakeShell({
-      ...stocked,
-      dictionaries: [
-        { ...english, index: { state: "failed", detail: "the file is damaged" } },
-        { ...japanese, index: { state: "pending" } },
-      ],
+  /** Rows 34px high from the top of the window, as jsdom has no layout. */
+  function layOut() {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const row = [...document.querySelectorAll("[data-row]")].indexOf(this);
+      return row < 0 ? new DOMRect(0, 0, 800, 600) : new DOMRect(0, row * 34, 800, 34);
     });
-    renderApp();
-    await openLibrary();
+  }
+  const drop = () => document.querySelector<HTMLElement>("[data-drop]");
 
-    const rows = within(screen.getByRole("table")).getAllByRole("row").slice(1);
-    expect(rows[0]!.textContent).toContain("Could not be indexed: the file is damaged");
-    expect(rows[1]!.textContent).toContain("Not indexed yet");
-    await userEvent.click(screen.getByRole("button", { name: "Index now" }));
-    expect(calls.at(-1)?.command).toBe("index_library");
+  it("leaves the list where it is scrolled to, whatever that does to the page behind it", async () => {
+    const { user, shell } = await openApp();
+    await user.type(searchField(), "serve{Enter}");
+    await pageOf("serve");
+    await user.click(screen.getByRole("button", { name: /^Library/ }));
+    await pageOf("Library");
+    const page = screen.getByRole("main");
+    page.scrollTop = 400;
+    const lookedUp = shell.sent("look_up").length;
+    screen.getAllByRole("button", { name: /^Move / })[0]!.focus();
+    await user.keyboard("{End}");
+    await waitFor(() => expect(shell.sent("look_up").length).toBeGreaterThan(lookedUp));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+    expect(page.scrollTop).toBe(400);
   });
 
-  it("a cancelled folder dialog changes nothing", async () => {
-    fakeShell(empty, { picked: null });
-    renderApp();
-    await openLibrary();
+  it("drags one to where a rule shows it would go", async () => {
+    const { shell } = await openLibrary();
+    layOut();
+    const held = grip(LEARNER.title!);
+    fireEvent.pointerDown(held, { button: 0, pointerId: 1, clientY: 10 });
+    fireEvent.pointerMove(held, { pointerId: 1, clientY: 34 + 20 });
+    expect([drop()!.dataset.row, drop()!.dataset.drop]).toEqual(["cidian", "before"]);
+    fireEvent.pointerMove(held, { pointerId: 1, clientY: 200 });
+    expect([drop()!.dataset.row, drop()!.dataset.drop]).toEqual(["cidian", "after"]);
+    fireEvent.pointerUp(held, { pointerId: 1, clientY: 200 });
+    await waitFor(() => expect(order(shell.kept.library)).toEqual(["kokugo", "cidian", "learner"]));
+    expect(drop()).toBeNull();
+    vi.restoreAllMocks();
+  });
 
-    await userEvent.click(screen.getByRole("button", { name: "Add folder…" }));
+  it("leaves it where it was on Esc, on a drop in its own place, and on a mere click", async () => {
+    const { shell } = await openLibrary();
+    layOut();
+    const held = grip(KOKUGO.title!);
+    fireEvent.pointerDown(held, { button: 0, pointerId: 1, clientY: 40 });
+    fireEvent.pointerMove(held, { pointerId: 1, clientY: 5 });
+    fireEvent.keyDown(held, { key: "Escape" });
+    fireEvent.pointerUp(held, { pointerId: 1, clientY: 5 });
+    await pageOf("Library"); // Esc went no further
 
-    expect(await screen.findByText(/No dictionaries yet/)).toBeTruthy();
+    fireEvent.pointerDown(held, { button: 0, pointerId: 2, clientY: 40 });
+    fireEvent.pointerMove(held, { pointerId: 2, clientY: 60 });
+    fireEvent.pointerUp(held, { pointerId: 2, clientY: 60 });
+    fireEvent.pointerDown(held, { button: 0, pointerId: 3, clientY: 40 });
+    fireEvent.pointerUp(held, { pointerId: 3, clientY: 40 });
+    expect(shell.changes("library")).toEqual([]);
+    vi.restoreAllMocks();
+  });
+});
+
+describe("Groups", () => {
+  it("are made in the Library with a name of their own, and filled by ticking", async () => {
+    const { user, shell } = await openLibrary({ library: { groups: [EXAM] } });
+    await user.click(screen.getByRole("button", { name: "New Group…" }));
+    await user.type(screen.getByRole("textbox", { name: "Group name" }), "Exam");
+    screen.getByText("Another Group already has this name.");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(true);
+    await user.clear(screen.getByRole("textbox", { name: "Group name" }));
+    await user.type(screen.getByRole("textbox", { name: "Group name" }), "Daily{Enter}");
+    expect((await screen.findByRole("button", { name: "Daily0" })).getAttribute("aria-pressed")).toBe("true");
+    screen.getByText(/^No dictionaries in it yet/);
+    await user.click(box(`${KOKUGO.title} is in Group Daily`));
+    await waitFor(() => expect(titles("Daily")).toEqual([KOKUGO.title]));
+    expect(titles("Not in this Group")).toEqual([LEARNER.title, CIDIAN.title]);
+    expect(shell.kept.library.groups[1]!.dictionaries).toEqual(["kokugo"]);
+  });
+
+  it("keep an order of their own", async () => {
+    const { user, shell } = await openLibrary({ library: { groups: [EXAM] } });
+    await user.click(screen.getByRole("button", { name: "Exam2" }));
+    expect(titles("Exam")).toEqual([CIDIAN.title, LEARNER.title]);
+    screen.getByRole("button", { name: `Move ${LEARNER.title}` }).focus();
+    await user.keyboard("{ArrowUp}");
+    await waitFor(() => expect(titles("Exam")).toEqual([LEARNER.title, CIDIAN.title]));
+    expect(order(shell.kept.library)).toEqual(["learner", "kokugo", "cidian"]);
+  });
+
+  it("are renamed and deleted; a deleted one comes back", async () => {
+    const { user, shell } = await openLibrary({ library: { groups: [EXAM] } });
+    await user.click(screen.getByRole("button", { name: "Exam2" }));
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    await user.keyboard("JLPT{Enter}");
+    await screen.findByRole("button", { name: "JLPT2" });
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(said()).toBe("Group “JLPT” deleted. Its dictionaries stay in the Library."));
+    expect(screen.getByRole("button", { name: "All dictionaries3" }).getAttribute("aria-pressed")).toBe("true");
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await screen.findByRole("button", { name: "JLPT2" });
+    expect(shell.kept.library.groups[0]!.dictionaries).toEqual(EXAM.dictionaries);
+  });
+
+  it("say when a Dictionary of theirs is off in the Library", async () => {
+    const { user } = await openLibrary({ dictionaries: [{ ...LEARNER, enabled: false }, KOKUGO, CIDIAN], library: { groups: [EXAM] } });
+    await user.click(screen.getByRole("button", { name: "Exam2" }));
+    screen.getByText(/^Off in “All dictionaries”/);
+  });
+});
+
+describe("the Current Group", () => {
+  const switcher = () => screen.getByRole<HTMLSelectElement>("combobox", { name: "Current Group" });
+
+  it("is offered in the cover band only once there are Groups", async () => {
+    await openApp();
+    expect(screen.queryByRole("combobox", { name: "Current Group" })).toBeNull();
+  });
+
+  it("is switched there, and the word on the page is looked up in it", async () => {
+    const { user } = await openApp({ library: { groups: [EXAM] } });
+    await user.type(searchField(), "serve{Enter}");
+    await screen.findByText("in 3 of 3 dictionaries");
+    await user.selectOptions(switcher(), "Exam");
+    await screen.findByText("in 2 of 2 dictionaries");
+    expect(screen.getAllByRole("region").map((section) => section.getAttribute("aria-label"))).toEqual([CIDIAN.title, LEARNER.title]);
+  });
+
+  it("that lacks the word points to where it is, and goes there", async () => {
+    const { user, shell } = await openApp({ library: { groups: [EXAM], currentGroup: "exam" } });
+    await user.type(searchField(), "さくら{Enter}");
+    await user.click(await screen.findByRole("button", { name: "“さくら” is in Group “All dictionaries”" }));
+    await screen.findByText("in 1 of 3 dictionaries");
+    await pageOf("さくら");
+    expect(shell.kept.library.currentGroup).toBeNull();
+    // Enter had looked it up already; going on to it is no second Lookup of another word.
+    expect(shell.kept.history).toEqual(["さくら"]);
+  });
+});
+
+describe("files that could not be opened", () => {
+  const locked: OpenFailure = { path: "/library/locked.mdx", reason: { kind: "needsRegistrationCode" } };
+  const CODE = "0123-4567 89ab cdef 0123 4567 89ab cdef";
+
+  it("are listed with a plain reason, and counted where the page starts", async () => {
+    await openLibrary({
+      library: {
+        failures: [
+          { path: "/library/notes.mdx", reason: { kind: "notADictionary" } },
+          { path: "/library/old.mdx", reason: { kind: "unsupportedVersion", detail: "0.9" } },
+          { path: "/library/cut.mdx", reason: { kind: "damaged" } },
+          { path: "/library/kept.mdx", reason: { kind: "wrongRegistrationCode" } },
+        ],
+      },
+    });
+    screen.getByRole("link", { name: "4 files could not be opened" });
+    screen.getByText("Not a dictionary file.");
+    screen.getByText("Format version 0.9 is not supported yet.");
+    screen.getByText("The file is damaged.");
+    screen.getByText("The registration code kept for it no longer unlocks it.");
+    screen.getByRole("button", { name: "Enter the registration code for /library/kept.mdx" });
+  });
+
+  async function openForm(register: (args: Record<string, unknown>) => unknown) {
+    const opened = await openLibrary({ library: { failures: [locked] }, commands: { register_dictionary: register } });
+    await opened.user.click(screen.getByRole("button", { name: "Enter the registration code for /library/locked.mdx" }));
+    await opened.user.type(screen.getByRole("textbox", { name: "E-mail" }), "reader@example.com");
+    return opened;
+  }
+
+  it("are unlocked with the code and e-mail", async () => {
+    const { user, shell } = await openForm(() => ({
+      ...shell.kept.library,
+      failures: [],
+      dictionaries: [...shell.kept.library.dictionaries, { ...shell.kept.library.dictionaries[0]!, id: "locked", title: "Locked", path: locked.path }],
+    }));
+    await user.type(screen.getByRole("textbox", { name: "Registration code" }), `${CODE}{Enter}`);
+    await waitFor(() => expect(said()).toBe("Locked is unlocked."));
+    expect(shell.sent("register_dictionary")).toEqual([{ path: locked.path, email: "reader@example.com", code: CODE }]);
+    expect(titles()).toContain("Locked");
+  });
+
+  it("say beside the form why a code was not accepted, and keep what was typed", async () => {
+    let error: object = { kind: "wrongCode" };
+    const { user, shell } = await openForm(() => Promise.reject(error));
+    const code = screen.getByRole<HTMLInputElement>("textbox", { name: "Registration code" });
+    await user.type(code, "123{Enter}");
+    expect(screen.getByRole("alert").textContent).toMatch(/^A registration code is 32 characters/);
+    expect(shell.sent("register_dictionary")).toEqual([]);
+    await user.clear(code);
+    await user.type(code, `${CODE}{Enter}`);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/^This registration code and e-mail do not unlock/));
+    expect(code.value).toBe(CODE);
+    error = { kind: "codeNeeded" };
+    await user.clear(code);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/does not carry its code/));
+    expect(said()).toBeNull();
   });
 });

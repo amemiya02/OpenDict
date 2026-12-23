@@ -1,22 +1,34 @@
+import { useEffect, useEffectEvent } from "react";
 import { IS_MAC, MOD } from "./platform";
+import { composing } from "./text";
 
 /**
- * The keyboard map: every shortcut of the main window, in one place. Each part of the
- * interface that answers a shortcut asks `shortcutOf` what an event means, and the command
- * palette shows the same keys with `hintOf`.
+ * The keyboard map: every shortcut of the app's windows, in one place, with how the
+ * interface shows it and how assistive technology names it.
  */
-export type Shortcut =
-  | { kind: "palette" }
-  | { kind: "focusSearch" }
-  | { kind: "back" }
-  | { kind: "forward" }
-  | { kind: "save" }
-  | { kind: "pronounce" }
-  /** The nth Dictionary on the page, from 0. */
-  | { kind: "jump"; index: number }
-  | { kind: "zoomIn" }
-  | { kind: "zoomOut" }
-  | { kind: "zoomReset" };
+const SHORTCUTS = {
+  palette: { hint: `${MOD} K` },
+  focusSearch: { hint: "/" },
+  back: { hint: "Alt ←" },
+  forward: { hint: "Alt →" },
+  save: { hint: `${MOD} D` },
+  undo: { hint: `${MOD} Z` },
+  settings: { hint: `${MOD} ,` },
+  quit: { hint: `${MOD} Q` },
+  pronounce: { hint: "Alt P" },
+  previousDictionary: { hint: "Alt ↑" },
+  nextDictionary: { hint: "Alt ↓" },
+  /** Answered by the search field, over a list that can forget a headword. */
+  forget: { hint: "Shift Del" },
+  zoomIn: { hint: `${MOD} =` },
+  zoomOut: { hint: `${MOD} −` },
+  zoomReset: { hint: `${MOD} 0` },
+} as const;
+
+export type ShortcutName = keyof typeof SHORTCUTS;
+
+/** `jump` goes to the nth Dictionary on the page, from 0. */
+export type Shortcut = { kind: ShortcutName } | { kind: "jump"; index: number };
 
 /** What a key press is made of: the fields of a keyboard event the map reads. */
 export interface Keys {
@@ -38,6 +50,14 @@ function altOnly(keys: Keys): boolean {
   return keys.altKey && !keys.ctrlKey && !keys.metaKey && !keys.shiftKey;
 }
 
+const WITH_ALT: Record<string, ShortcutName> = {
+  ArrowLeft: "back",
+  ArrowRight: "forward",
+  ArrowUp: "previousDictionary",
+  ArrowDown: "nextDictionary",
+};
+const WITH_MOD: Record<string, ShortcutName> = { k: "palette", l: "focusSearch", d: "save", z: "undo", q: "quit", ",": "settings" };
+
 /**
  * The shortcut `keys` press, if any. `inTextField`: the focus is where the reader types,
  * so a bare `/` is typed, not a shortcut.
@@ -45,13 +65,11 @@ function altOnly(keys: Keys): boolean {
 export function shortcutOf(keys: Keys, inTextField = false): Shortcut | null {
   const key = keys.key.length === 1 ? keys.key.toLowerCase() : keys.key;
   if (altOnly(keys)) {
-    if (key === "ArrowLeft") return { kind: "back" };
-    if (key === "ArrowRight") return { kind: "forward" };
+    if (WITH_ALT[key]) return { kind: WITH_ALT[key] };
     if (keys.code === "KeyP" || key === "p") return { kind: "pronounce" };
     // By code first: Alt (Option) with a digit types another character on some layouts.
     const digit = /^(?:Digit|Numpad)([1-9])$/.exec(keys.code)?.[1] ?? /^[1-9]$/.exec(key)?.[0];
-    if (digit) return { kind: "jump", index: Number(digit) - 1 };
-    return null;
+    return digit ? { kind: "jump", index: Number(digit) - 1 } : null;
   }
   // Zoom takes ⌘/Ctrl with or without Shift: "+" is Shift+= on many layouts.
   if ((keys.ctrlKey || keys.metaKey) && !keys.altKey) {
@@ -59,12 +77,7 @@ export function shortcutOf(keys: Keys, inTextField = false): Shortcut | null {
     if (key === "-" || keys.code === "NumpadSubtract") return { kind: "zoomOut" };
     if (key === "0" || keys.code === "Numpad0") return { kind: "zoomReset" };
   }
-  if (modOnly(keys) && !keys.shiftKey) {
-    if (key === "k") return { kind: "palette" };
-    if (key === "l") return { kind: "focusSearch" };
-    if (key === "d") return { kind: "save" };
-    return null;
-  }
+  if (modOnly(keys) && !keys.shiftKey) return WITH_MOD[key] ? { kind: WITH_MOD[key] } : null;
   if (key === "/" && !keys.altKey && !keys.ctrlKey && !keys.metaKey && !inTextField) return { kind: "focusSearch" };
   return null;
 }
@@ -77,56 +90,85 @@ export function isTextField(target: EventTarget | null): boolean {
 }
 
 /** The shortcut a keyboard event presses, if any; none while an IME is composing. */
-export function shortcutOfEvent(event: KeyboardEvent): Shortcut | null {
-  if (event.isComposing || event.keyCode === 229) return null;
+function shortcutOfEvent(event: KeyboardEvent): Shortcut | null {
+  if (composing(event)) return null;
   return shortcutOf(event, isTextField(event.target));
 }
 
-/** The keys of a shortcut as the interface shows them ("Ctrl K", "Alt ←"). */
-export function hintOf(shortcut: Shortcut): string {
-  switch (shortcut.kind) {
-    case "palette":
-      return `${MOD} K`;
-    case "focusSearch":
-      return "/";
-    case "back":
-      return "Alt ←";
-    case "forward":
-      return "Alt →";
-    case "save":
-      return `${MOD} D`;
-    case "pronounce":
-      return "Alt P";
-    case "jump":
-      return `Alt ${shortcut.index + 1}`;
-    case "zoomIn":
-      return `${MOD} =`;
-    case "zoomOut":
-      return `${MOD} −`;
-    case "zoomReset":
-      return `${MOD} 0`;
-  }
+/**
+ * Answers the window's shortcuts, wherever the focus is in it (inside an Entry frame too:
+ * the frame reports its keys and EntryFrame presses them again). `answer` hears whether the
+ * press came `fromEntry`, where a script may have made it up. It returns false for a
+ * shortcut it leaves alone; one it takes never reaches the webview, which would otherwise
+ * navigate, bookmark or zoom.
+ */
+export function useShortcuts(answer: (shortcut: Shortcut, fromEntry: boolean) => boolean | void) {
+  useKeys((event) => {
+    const shortcut = shortcutOfEvent(event);
+    // The keys pressed in a frame's own document never reach this one.
+    if (shortcut && answer(shortcut, event.target instanceof HTMLIFrameElement) !== false) event.preventDefault();
+  });
+}
+
+/** Answers Esc wherever nothing nearer to the focus has. */
+export function useEscape(answer: () => void) {
+  useKeys((event) => {
+    if (event.key !== "Escape" || composing(event)) return;
+    event.preventDefault();
+    answer();
+  });
+}
+
+/** Hears the keys pressed anywhere in the window that nothing nearer has answered. */
+function useKeys(hear: (event: KeyboardEvent) => void) {
+  const heard = useEffectEvent((event: KeyboardEvent) => {
+    if (!event.defaultPrevented) hear(event);
+  });
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => heard(event);
+    document.addEventListener("keydown", listener);
+    return () => document.removeEventListener("keydown", listener);
+  }, []);
+}
+
+/** A shortcut's keys as the interface shows them ("Ctrl K", "Alt ←"). */
+export function hintOf(shortcut: ShortcutName): string {
+  return SHORTCUTS[shortcut].hint;
+}
+
+export function jumpHint(index: number): string | undefined {
+  return index < 9 ? `Alt ${index + 1}` : undefined;
+}
+
+const ARIA_KEYS: Record<string, string> = { "←": "ArrowLeft", "→": "ArrowRight", "↑": "ArrowUp", "↓": "ArrowDown", "⌘": "Meta", Ctrl: "Control", "−": "-" };
+
+/** A keyboard hint in the form `aria-keyshortcuts` takes ("Control+K"). */
+export function ariaKeys(hint: string): string {
+  return hint
+    .split(" ")
+    .map((key) => ARIA_KEYS[key] ?? key)
+    .join("+");
 }
 
 /**
- * Presses a shortcut's keys on `target`, for actions owned by the part of the interface
- * that answers those keys (the thumb index jumps on Alt + digit), and for keys pressed
- * inside an Entry frame, which the app's own document never hears.
+ * The shortcuts an Entry frame may press. A Dictionary's script can have a key the reader
+ * presses in its Entry pass for any other, so none of these ends, undoes or removes
+ * anything: `save` from there only ever saves. `FRAME_SCRIPT` (src-tauri/src/entry_protocol.rs) reports the same keys.
  */
-export function press(keys: Keys, target: EventTarget = window): void {
-  target.dispatchEvent(new KeyboardEvent("keydown", { ...keys, bubbles: true, cancelable: true }));
-}
+const FROM_FRAMES: ReadonlySet<Shortcut["kind"]> = new Set<Shortcut["kind"]>([
+  ...(["palette", "focusSearch", "settings", "save", "pronounce", "back", "forward"] as const),
+  ...(["jump", "previousDictionary", "nextDictionary", "zoomIn", "zoomOut", "zoomReset"] as const),
+]);
 
-/** The keys that press `shortcut` (the first, where there are several). */
-export function keysOf(shortcut: Extract<Shortcut, { kind: "jump" }>): Keys {
-  const digit = String(shortcut.index + 1);
-  return { key: digit, code: `Digit${digit}`, altKey: true, ctrlKey: false, metaKey: false, shiftKey: false };
+/** Presses keys pressed inside an Entry frame on the frame itself, for the app's own document to hear. */
+export function press(keys: Keys, target: EventTarget): void {
+  target.dispatchEvent(new KeyboardEvent("keydown", { ...keys, bubbles: true, cancelable: true }));
 }
 
 /**
  * A key press an Entry frame reported, as the app accepts it: exactly the fields of
- * `Keys` with the right types and plausible values, pressing one of the app's shortcuts.
- * Anything else is null.
+ * `Keys` with the right types and plausible values, pressing one of the shortcuts frames
+ * may press. Anything else is null.
  */
 export function keysFromFrame(message: Record<string, unknown>): Keys | null {
   const { key, code, altKey, ctrlKey, metaKey, shiftKey } = message;
@@ -135,5 +177,6 @@ export function keysFromFrame(message: Record<string, unknown>): Keys | null {
   if (typeof altKey !== "boolean" || typeof ctrlKey !== "boolean" || typeof metaKey !== "boolean" || typeof shiftKey !== "boolean") return null;
   const keys = { key, code, altKey, ctrlKey, metaKey, shiftKey };
   // The frame reports `/` only where the reader was not typing.
-  return shortcutOf(keys, false) ? keys : null;
+  const shortcut = shortcutOf(keys, false);
+  return shortcut && FROM_FRAMES.has(shortcut.kind) ? keys : null;
 }

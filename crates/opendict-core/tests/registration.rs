@@ -64,7 +64,7 @@ fn a_dictionary_with_an_encrypted_key_index_opens_with_no_input() {
     library.build_indexes();
 
     assert_eq!(titles(&library), ["Indexed"]);
-    assert_eq!(library.look_up("apple").unwrap().len(), 1);
+    assert_eq!(library.look_up("apple").entries.len(), 1);
 }
 
 #[test]
@@ -80,12 +80,13 @@ fn a_dictionary_that_needs_a_code_opens_once_the_code_and_email_are_entered() {
     );
 
     library.register(&path, registration(EMAIL, CODE)).unwrap();
+    library.rescan().unwrap();
     library.build_indexes();
 
     assert_eq!(titles(&library), ["Bought"]);
     assert_eq!(failure_of(&library, &path), None);
     assert_eq!(
-        library.look_up("apple").unwrap()[0].html,
+        library.look_up("apple").entries[0].html,
         "<p>apple in Bought (sample)</p>"
     );
 }
@@ -98,6 +99,7 @@ fn the_registration_is_kept_so_the_dictionary_opens_on_the_next_start() {
     let mut library = load(data.path());
     library.add_folder(folder.path()).unwrap();
     library.register(&path, registration(EMAIL, CODE)).unwrap();
+    library.rescan().unwrap();
     drop(library);
 
     let library = load(data.path());
@@ -148,6 +150,7 @@ fn a_kept_registration_that_stops_working_is_reported_as_wrong() {
     let mut library = load(data.path());
     library.add_folder(folder.path()).unwrap();
     library.register(&path, registration(EMAIL, CODE)).unwrap();
+    library.rescan().unwrap();
     drop(library);
     // The file is replaced by an edition registered to someone else.
     put(
@@ -174,6 +177,7 @@ fn the_email_alone_is_enough_when_the_code_is_in_a_key_file_beside_the_dictionar
     library.add_folder(folder.path()).unwrap();
 
     library.register(&path, registration(EMAIL, "")).unwrap();
+    library.rescan().unwrap();
 
     assert_eq!(titles(&library), ["Bought"]);
 }
@@ -236,6 +240,7 @@ fn the_resources_of_a_registered_dictionary_open_with_the_same_registration() {
     let mut library = load(data.path());
     library.add_folder(folder.path()).unwrap();
     library.register(&path, registration(EMAIL, CODE)).unwrap();
+    library.rescan().unwrap();
 
     let id = library.dictionaries().next().unwrap().id.clone();
     assert_eq!(
@@ -245,19 +250,14 @@ fn the_resources_of_a_registered_dictionary_open_with_the_same_registration() {
 }
 
 #[test]
-fn a_damaged_registrations_file_is_reported_without_quoting_it() {
+fn a_damaged_registrations_file_is_set_aside_and_the_library_still_opens() {
     let data = tempfile::tempdir().unwrap();
-    std::fs::write(
-        data.path().join("registrations.json"),
-        format!(r#"{{"bought.mdx": "{EMAIL}""#),
-    )
-    .unwrap();
+    let damaged = format!(r#"{{"bought.mdx": "{EMAIL}""#);
+    std::fs::write(data.path().join("registrations.json"), &damaged).unwrap();
 
-    let error = Library::load(&data.path().join("library.json"))
-        .err()
-        .expect("a damaged file is reported")
-        .to_string();
+    let library = Library::load(&data.path().join("library.json")).unwrap();
 
-    assert!(error.contains("registrations.json"), "{error}");
-    assert!(!error.contains(EMAIL), "{error}");
+    let aside: Vec<_> = library.set_aside().collect();
+    assert_eq!(aside, [data.path().join("registrations.damaged.json")]);
+    assert_eq!(std::fs::read_to_string(aside[0]).unwrap(), damaged);
 }

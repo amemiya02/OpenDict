@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-suggest-after"
+description = "Enables the suggest_after command without any pre-configured scope."
+commands.allow = ["suggest_after"]
+
+[[permission]]
+identifier = "deny-suggest-after"
+description = "Denies the suggest_after command without any pre-configured scope."
+commands.deny = ["suggest_after"]

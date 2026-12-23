@@ -24,7 +24,7 @@ fn returns_the_entry_for_an_exact_headword() {
     put(folder.path(), "english/sample.mdx", &sample_dictionary());
 
     let library = Library::open(folder.path()).unwrap();
-    let entries = library.look_up("serendipity").unwrap();
+    let entries = library.look_up("serendipity").entries;
 
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].dictionary_title, "Sample English Dictionary");
@@ -38,7 +38,7 @@ fn finds_nothing_for_a_headword_no_dictionary_has() {
 
     let library = Library::open(folder.path()).unwrap();
 
-    assert_eq!(library.look_up("pear").unwrap(), []);
+    assert_eq!(library.look_up("pear").entries, []);
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn every_dictionary_with_the_headword_answers_in_library_order() {
     );
 
     let library = Library::open(folder.path()).unwrap();
-    let entries = library.look_up("apple").unwrap();
+    let entries = library.look_up("apple").entries;
 
     let answered: Vec<_> = entries
         .iter()
@@ -96,10 +96,10 @@ fn follows_redirects_and_survives_a_redirect_cycle() {
     let library = Library::open(folder.path()).unwrap();
 
     assert_eq!(
-        library.look_up("colr").unwrap()[0].html,
+        library.look_up("colr").entries[0].html,
         "<p>the property of reflecting light</p>"
     );
-    assert_eq!(library.look_up("ping").unwrap(), []);
+    assert_eq!(library.look_up("ping").entries, []);
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn a_dictionary_that_fails_to_open_does_not_stop_the_others() {
     assert_eq!(library.dictionaries().count(), 1);
     assert_eq!(library.failures().len(), 1);
     assert!(library.failures()[0].path.ends_with("broken.mdx"));
-    assert_eq!(library.look_up("apple").unwrap().len(), 1);
+    assert_eq!(library.look_up("apple").entries.len(), 1);
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn names_an_untitled_dictionary_after_its_file() {
     let library = Library::open(folder.path()).unwrap();
 
     assert_eq!(
-        library.look_up("apple").unwrap()[0].dictionary_title,
+        library.look_up("apple").entries[0].dictionary_title,
         "pocket"
     );
 }
@@ -150,7 +150,7 @@ fn follows_a_redirect_chain_to_its_end() {
     let library = Library::open(folder.path()).unwrap();
 
     assert_eq!(
-        library.look_up("hop6").unwrap()[0].html,
+        library.look_up("hop6").entries[0].html,
         "<p>the real Entry</p>"
     );
 }
@@ -175,9 +175,9 @@ fn gives_up_on_redirects_that_loop_or_lead_nowhere() {
     let library = Library::open(folder.path()).unwrap();
 
     for headword in ["self", "into", "loop-a", "dangling", "long1"] {
-        assert_eq!(library.look_up(headword).unwrap(), [], "{headword}");
+        assert_eq!(library.look_up(headword).entries, [], "{headword}");
     }
-    assert_eq!(library.look_up("long41").unwrap()[0].html, "<p>a fruit</p>");
+    assert_eq!(library.look_up("long41").entries[0].html, "<p>a fruit</p>");
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn a_redirect_inside_one_dictionary_does_not_reach_another() {
 
     let answered: Vec<_> = library
         .look_up("color")
-        .unwrap()
+        .entries
         .into_iter()
         .map(|e| e.dictionary_title)
         .collect();
@@ -208,28 +208,37 @@ fn a_redirect_inside_one_dictionary_does_not_reach_another() {
 }
 
 #[test]
-fn an_entry_lists_the_audio_it_offers_in_order() {
+fn an_entry_offers_its_first_audio() {
     let folder = tempfile::tempdir().unwrap();
-    put(
-        folder.path(),
-        "sample.mdx",
-        &MdxBuilder::new()
-            .entry(
-                "apple",
-                r#"<a href="sound://uk/apple.mp3"><img src="uk.png"></a>
-                   <a class="us" href='SOUND://us\apple.mp3'>US</a>
-                   <a href=sound://a&amp;b.spx>both</a>
-                   <a href="entry://pear">pear</a>
-                   <p>a sound:// in prose is not a link</p>"#,
-            )
-            .entry("pear", "<p>no audio</p>"),
-    );
+    let offers = [
+        (
+            r#"<a href="entry://pear">pear</a> <a href="sound://uk/apple.mp3"><img src="uk.png"></a>
+               <a href="sound://us/apple.mp3">US</a>"#,
+            Some("uk/apple.mp3"),
+        ),
+        (
+            r"<a class=us HREF='SOUND://us\apple.mp3'>US</a>",
+            Some(r"us\apple.mp3"),
+        ),
+        ("<a href=sound://a&amp;b.spx>both</a>", Some("a&b.spx")),
+        (
+            r#"<p>href="sound://no.mp3" in prose</p><!-- <a href="sound://no.mp3"> -->"#,
+            None,
+        ),
+        (r#"<a href="sound://">empty</a>"#, None),
+    ];
+    let dictionary = offers
+        .iter()
+        .enumerate()
+        .fold(MdxBuilder::new(), |dictionary, (n, (html, _))| {
+            dictionary.entry(&format!("word{n}"), html)
+        });
+    put(folder.path(), "sample.mdx", &dictionary);
 
     let library = Library::open(folder.path()).unwrap();
 
-    assert_eq!(
-        library.look_up("apple").unwrap()[0].sounds(),
-        ["uk/apple.mp3", r"us\apple.mp3", "a&b.spx"]
-    );
-    assert!(library.look_up("pear").unwrap()[0].sounds().is_empty());
+    for (n, (html, sound)) in offers.iter().enumerate() {
+        let answers = library.look_up(&format!("word{n}"));
+        assert_eq!(answers.entries[0].sound().as_deref(), *sound, "{html}");
+    }
 }

@@ -77,7 +77,10 @@ fn check_each(files: Vec<PathBuf>, check: fn(&Path) -> Result<String, String>) {
 
 fn check_mdx(path: &Path) -> Result<String, String> {
     let mdx = Mdx::open(path).map_err(|e| format!("open: {e}"))?;
-    let headwords: Vec<&str> = mdx.headwords().collect();
+    let headwords: Vec<&str> = mdx
+        .headwords()
+        .map_err(|e| format!("headwords: {e}"))?
+        .collect();
     if headwords.is_empty() {
         return Err("no headwords".to_owned());
     }

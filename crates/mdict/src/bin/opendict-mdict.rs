@@ -98,7 +98,7 @@ fn run(command: Command) -> Result<(), Failure> {
                     writeln!(out, "{path}")?;
                 }
             } else {
-                for headword in Mdx::open(&file)?.headwords() {
+                for headword in Mdx::open(&file)?.headwords()? {
                     writeln!(out, "{headword}")?;
                 }
             }
