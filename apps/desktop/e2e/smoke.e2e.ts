@@ -16,6 +16,7 @@ import { release, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { chromium, type Browser, type Frame, type Page } from "playwright-core";
 
 /** The Mini Window's settings for the run (see src-tauri/src/mini/settings.rs). */
@@ -195,6 +196,20 @@ async function invoke<T>(command: string, args: Record<string, unknown> = {}, fr
       (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__.invoke(command, args),
     [command, args] as const,
   ) as Promise<T>;
+}
+
+/**
+ * Reads until it says what is wanted. The page shows a change at once, the shell a moment
+ * later: it saves the change first and only then does its part.
+ */
+async function becomes<T>(wanted: T, read: () => Promise<T>) {
+  const deadline = Date.now() + 5_000;
+  let now = await read();
+  while (!isDeepStrictEqual(now, wanted) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    now = await read();
+  }
+  assert.deepEqual(now, wanted);
 }
 
 /** Opens one of the app's own pages from the cover band. */
@@ -580,7 +595,7 @@ test("in the dark theme Entries are recoloured unless shown as authored; text si
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
   assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--paper").trim()), "#111a30", "bookcloth navy");
   // The shell gave the window the theme as well, so its native frame (and Mica) match the page.
-  assert.equal(await invoke("plugin:window|theme", { label: "main" }), "dark");
+  await becomes("dark", () => invoke<string>("plugin:window|theme", { label: "main" }));
   await reading.getByRole("button", { name: "Larger text" }).click();
   await reading.getByRole("button", { name: "Larger text" }).click();
   await reading.getByText("18 px").waitFor({ timeout: 5_000 });
@@ -609,9 +624,12 @@ test("in the dark theme Entries are recoloured unless shown as authored; text si
   await page.waitForFunction((before) => Math.abs(devicePixelRatio / before - 1.1) < 0.02, ratio, { timeout: 5_000 });
 
   // Everything is kept in the reader's preferences.
-  assert.deepEqual((await invoke<{ value: object }>("appearance")).value, { theme: "dark", allAsAuthored: false, textSize: 18, zoom: 110 });
-  const { entries } = await invoke<{ entries: { dictionaryTitle: string; asAuthored: boolean }[] }>("look_up", { headword: "serendipity" });
-  assert.equal(entries.find((e) => e.dictionaryTitle === "Sample English Dictionary")?.asAuthored, true);
+  const kept = async () => (await invoke<{ value: object }>("appearance")).value;
+  await becomes({ theme: "dark", allAsAuthored: false, textSize: 18, zoom: 110 }, kept);
+  await becomes(true, async () => {
+    const { entries } = await invoke<{ entries: { dictionaryTitle: string; asAuthored: boolean }[] }>("look_up", { headword: "serendipity" });
+    return entries.find((e) => e.dictionaryTitle === "Sample English Dictionary")?.asAuthored;
+  });
 
   // Back as it was, for the tests after this one.
   await page.keyboard.press("Control+Digit0");
@@ -624,7 +642,7 @@ test("in the dark theme Entries are recoloured unless shown as authored; text si
   await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
   if (process.env.OPENDICT_E2E_SCREENSHOT) await page.screenshot({ path: process.env.OPENDICT_E2E_SCREENSHOT.replace(/\.png$/, "-reading-light.png") });
   await reading.getByRole("group", { name: "Theme" }).getByRole("radio", { name: "Follow system" }).check();
-  assert.deepEqual((await invoke<{ value: object }>("appearance")).value, { theme: "system", allAsAuthored: false, textSize: 16, zoom: 100 });
+  await becomes({ theme: "system", allAsAuthored: false, textSize: 16, zoom: 100 }, kept);
   await lookUp("serendipity"); // back on the page
 });
 
