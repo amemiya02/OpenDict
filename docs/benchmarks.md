@@ -38,7 +38,7 @@ memory over the whole run.
 
 | Date | Version | Collection | First scan | Index build (slowest) | Stored | Later start | look_up median / p95 / max | suggest typing / misspelt / pattern | Peak memory |
 |---|---|---|---|---|---|---|---|---|---|
-| 2026-12-23 | the version after 0.1.2 | 36 MDX, 8.73 M headwords | 21 ms | 3.8 s (0.7 s, 1.46 M headwords) | 458 MiB | 19 ms | 0.8 / 9.6 / 25 ms | 0.08 / 25 / 14 ms | 221 MiB |
+| 2026-12-23 | 0.1.3 | 36 MDX, 8.73 M headwords | 21 ms | 3.8 s (0.7 s, 1.46 M headwords) | 458 MiB | 19 ms | 0.8 / 9.6 / 25 ms | 0.08 / 25 / 14 ms | 221 MiB |
 | 2026-12-23 | 0.1.2 | the same | 23 ms | 10.6 s (1.7 s, 1.46 M headwords) | 458 MiB | 32 ms | 2.2 / 19 / 107 ms | 4.2 / 2,668 / 1,395 ms | 460 MiB |
 | 2026-11-17 | ticket/6 | the same | 18 ms | 5.1–5.7 s (0.8–1.2 s, 1.46 M headwords) | 407 MiB | 18–23 ms | 1.9 / 18–19 / 40–49 ms | not measured | not measured |
 | 2026-11-17 | ticket/6 | 1 MDX, 187 k headwords | 1 ms | 91 ms | 8 MiB | < 1 ms | 0.4 / 1.1 / 1.4 ms | not measured | not measured |
